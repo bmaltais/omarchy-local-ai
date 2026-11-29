@@ -208,6 +208,99 @@ check("integrated graphics on xe with no name of its own is named by its device 
 (drm / "devices" / "0000:00:02.0" / "driver").unlink()
 (drm / "devices" / "0000:00:02.0" / "driver").symlink_to(drm / "drivers" / "i915")
 check("integrated graphics on the older i915 driver is no GPU", a.intel_gpus(64, str(drm)) == [])
+
+# Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
+# compute-capable APUs and discrete AMD cards remain.
+kfd = Path(os.environ["HOME"]) / "amd-kfd"
+amd_drm = Path(os.environ["HOME"]) / "amd-drm"
+for idx, (ver, minor, simd, per_cu, vram_gb, gtt_gb) in enumerate((
+    (100306, 128, 4, 2, 0.5, 22.63),    # Radeon 610M (2 CUs, unified) -> excluded
+    (110003, 129, 24, 2, 0.5, 22.63),   # Radeon 780M (12 CUs, unified) -> kept
+    (110501, 130, 80, 2, 0.5, 60.0),    # Strix Halo (40 CUs, unified) -> kept
+    (110000, 131, 4, 2, 24.0, 32.0),    # Discrete AMD card (VRAM >= 4 GiB) -> kept
+)):
+  node = kfd / str(idx + 1)
+  node.mkdir(parents=True)
+  (node / "properties").write_text(f"gfx_target_version {ver}\ndrm_render_minor {minor}\nsimd_count {simd}\nsimd_per_cu {per_cu}\n")
+  dev = amd_drm / f"renderD{minor}" / "device"
+  dev.mkdir(parents=True)
+  (dev / "mem_info_vram_total").write_text(f"{int(vram_gb * 2**30)}\n")
+  (dev / "mem_info_gtt_total").write_text(f"{int(gtt_gb * 2**30)}\n")
+found_amd = a.amd_gpus(str(kfd), str(amd_drm))
+check("display-only AMD iGPUs (< 8 CUs) are excluded while APUs and discrete cards stay",
+      [g["family"] for g in found_amd] == ["amd-gfx1103", "amd-strix-halo", "amd-gfx1100"], str([g["family"] for g in found_amd]))
+
+# Discrete NVIDIA GPUs on x86: detected via nvidia-smi, classed by vram_class, and outrank iGPUs.
+smi_rows = [
+    "0, NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0, GPU-1111",
+    "1, NVIDIA GeForce RTX 4090, 24576, 8.9, GPU-2222",
+    "2, NVIDIA GeForce RTX 5090, 32607, 12.0, GPU-3333",
+]
+with patch.object(a, "_nvidia_smi", return_value=smi_rows):
+  nv_cards = a.nvidia_gpus()
+check("discrete NVIDIA GPUs parse name, VRAM, vram_class and unified=False",
+      [(g["family"], g["vram_class"], g["unified"]) for g in nv_cards] == [
+          ("nvidia-rtx5070-laptop", 8, False),
+          ("nvidia-rtx4090", 24, False),
+          ("nvidia-rtx5090", 32, False),
+      ], str(nv_cards))
+with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", return_value=[]), \
+     patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "nvidia_gpus", side_effect=AssertionError("unified platform should not probe discrete nvidia")), \
+     patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}):
+  check("unified NVIDIA platforms do not also probe discrete NVIDIA cards", [g["family"] for g in a.machine_profile()["gpus"]] == ["nvidia-gb10"])
+
+igpu_big_gtt = {"vendor": "amd", "family": "amd-gfx1103", "render_node": "/dev/dri/renderD128", "unified": True, "memory_gib": 54.4}
+dgpu_card = {"vendor": "amd", "family": "amd-gfx1100", "render_node": "/dev/dri/renderD129", "unified": False, "memory_gib": 24.0}
+dual_amd = {"platform": "x86", "ram_gib": 64, "ram_class": 64, "gpus": [igpu_big_gtt, dgpu_card]}
+small_img = {"kind": "image", "variant": [{"peak_ram_gib": 11, "peak_gpu_gib": 11}]}
+big_vid = {"kind": "video", "variant": [{"peak_ram_gib": 38, "peak_gpu_gib": 38}]}
+amd_rt = {"gpus": ["amd"]}
+check("recipe_gpu prefers a discrete GPU when it fits, and falls back to a larger fitting integrated GPU",
+      a.recipe_gpu(dual_amd, small_img, runtime=amd_rt) == dgpu_card
+      and a.recipe_gpu(dual_amd, big_vid, runtime=amd_rt) == igpu_big_gtt)
+dual_cat = SimpleNamespace(
+  recipes={"big-vid": dict(big_vid, runtime="amd-rt", hardware=[{"gpu": "amd-gfx1103", "ram_class": 64, "measured": "m.toml"}])},
+  runtimes={"amd-rt": amd_rt},
+  best={"class": [{"gpu": "amd-gfx1103", "ram_class": 64, "recipes": ["big-vid"], "videos": ["big-vid"]}]},
+)
+check("resolve_best preserves the fitting GPU it selected",
+      a.resolve_best(dual_cat, dual_amd, field="videos")[3] == igpu_big_gtt)
+dgpu_5070 = nv_cards[0]
+dual_profile = {"platform": "x86", "ram_gib": 30.63, "ram_class": 32, "gpus": [igpu_big_gtt, dgpu_5070]}
+check("a discrete GPU outranks an integrated GPU even when GTT exceeds VRAM", a.choose_gpu(dual_profile) == dgpu_5070)
+pair_gpu = {"vendor": "nvidia", "family": "nvidia-gb10-pair", "nodes": 2, "unified": True, "memory_gib": 120}
+check("a paired unified GPU still outranks a single discrete GPU", a.choose_gpu({"platform": "aarch64-gb10", "ram_gib": 120, "ram_class": 128, "gpus": [dgpu_5070, pair_gpu]}) == pair_gpu)
+
+with patch.object(a, "_nvidia_smi", return_value=["7168"]), patch.object(a, "meminfo", return_value={"MemAvailable": 20 * 2**30}):
+  check("free memory on a discrete NVIDIA GPU reads free VRAM from nvidia-smi", a.free_memory(dgpu_5070) == (20.0, 7.0))
+
+nv_cg = Path(os.environ["HOME"]) / "nv-cg"
+(nv_cg / "unit").mkdir(parents=True)
+(nv_cg / "unit" / "memory.stat").write_text(f"anon {2**30}\n")
+(nv_cg / "unit" / "cgroup.procs").write_text("424242\n")
+with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="424242, 4096\n999999, 8192\n")):
+  check("held_bytes includes discrete NVIDIA VRAM held by processes in the cgroup",
+        a.held_bytes("/unit", str(nv_cg), str(nv_cg / "no-proc")) == 5 * 2**30)
+
+cdi_rt = {"run": {"devices": ["cdi-nvidia"]}}
+check("device_lines binds the selected discrete NVIDIA card by UUID and keeps all for unified NVIDIA",
+      a.device_lines(cdi_rt, nv_cards[0]) == ["AddDevice=nvidia.com/gpu=GPU-1111"]
+      and a.device_lines(cdi_rt, nv_cards[1]) == ["AddDevice=nvidia.com/gpu=GPU-2222"]
+      and a.device_lines(cdi_rt, {"vendor": "nvidia", "family": "nvidia-gb10", "unified": True}) == ["AddDevice=nvidia.com/gpu=all"])
+
+# Discrete vram_class matching, measurement lookup and validation.
+vram_entry = {"gpu": "nvidia-rtx4090", "vram_class": 24, "recipes": ["dgpu-model"]}
+vram_recipe = dict(recipe, runtime="cuda", hardware=[{"gpu": "nvidia-rtx4090", "measured": "gb10.toml"}])
+check("vram_class matches a discrete GPU regardless of host ram_class, inheriting smaller classes only",
+      a.match_class({"class": [vram_entry]}, {"ram_class": 64, "platform": "x86"}, nv_cards[1]) == vram_entry
+      and a.match_class({"class": [dict(vram_entry, vram_class=16)]}, {"ram_class": 64, "platform": "x86"}, nv_cards[1]) == dict(vram_entry, vram_class=16)
+      and a.match_class({"class": [dict(vram_entry, vram_class=32)]}, {"ram_class": 64, "platform": "x86"}, nv_cards[1]) is None)
+check("load_measurement resolves per-chip entries for discrete GPUs",
+      a.load_measurement(SimpleNamespace(root=str(shared)), vram_recipe, {"ram_class": 64, "platform": "x86"}, nv_cards[1]).get("long", {}).get("decode_tok_s") == 60.0)
+check("best entries require exactly one of ram_class or vram_class, and hardware rejects vram_class",
+      not a.validate_best({"class": [vram_entry]}, {"dgpu-model": vram_recipe})
+      and any("ram_class" in e and "vram_class" in e for e in a.validate_best({"class": [dict(vram_entry, ram_class=64)]}, {"dgpu-model": vram_recipe}))
+      and any("vram_class" in e for e in a.validate_recipe("m", dict(vram_recipe, hardware=[{"gpu": "nvidia-rtx4090", "vram_class": 24, "measured": "gb10.toml"}]), {"cuda": dict(runtime, gpus=["nvidia"], run={"devices": ["cdi-nvidia"]})})))
 check("a runtime runs on the vendors and classes it lists, and no other",
       a.runtime_supports(dict(runtime, gpus=["intel"]), lunar[0]) and a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), arc[0])
       and not a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), lunar[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), arc[0]))
@@ -244,13 +337,13 @@ with patch.object(a, "meminfo", return_value={"MemFree": 16 * 2**30}), patch("bu
 
 # A 64 GB Strix Halo on a stock kernel: the GPU maps half of RAM until use raises the cap.
 halo = {"vendor": "amd", "family": "amd-strix-halo", "memory_gib": 31.6, "unified": True}
-with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_gpus", return_value=[dict(halo)]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 62 * 2**30}):
+with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_gpus", return_value=[dict(halo)]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "nvidia_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 62 * 2**30}):
   halo = a.machine_profile()["gpus"][0]
 needs_more = dict(variant, peak_gpu_gib=38, peak_ram_gib=38)
 check("a unified AMD GPU fits by the cap use can raise it to", halo["max_memory_gib"] == 54 and a.fits(needs_more, profile, halo, "model")[0])
 # A 64 GB Arc B390 on a stock kernel: the page limit holds it to half of RAM, Mesa to three quarters.
 arc_b390 = {"vendor": "intel", "family": "intel-arc-b390", "memory_gib": 31.15, "unified": True}
-with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[dict(arc_b390)]), patch.object(a, "meminfo", return_value={"MemTotal": 62.3 * 2**30}):
+with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[dict(arc_b390)]), patch.object(a, "nvidia_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 62.3 * 2**30}):
   arc_b390 = a.machine_profile()["gpus"][0]
 check("an Intel GPU fits by the three quarters Mesa lets it address once use raises the cap", abs(arc_b390["max_memory_gib"] - 46.7) < 0.1 and a.fits(needs_more, profile, arc_b390, "model")[0]
       and not a.fits(dict(needs_more, peak_gpu_gib=48), profile, arc_b390, "model")[0])
@@ -584,6 +677,9 @@ same_rt["pair"].update(state="/state", env={"NCCL_COMM_ID": "@MASTER_ADDR@:@MAST
 check("a paired runtime may run the head's command on both ranks, with its own NCCL settings", not a.validate_runtime("same", same_rt), "\n".join(a.validate_runtime("same", same_rt)))
 same_text = a.render_container("paired", paired, same_rt, paired["variant"][0], {"model": "model"}, pair_gpu, "b" * 16)
 check("a state path mounts the rank folder writable", f"models/paired/{'b' * 16}.rank0:/state\n" in same_text)
+with patch.object(a, "data_dir", return_value=str(Path(os.environ["HOME"]) / ".local/state/omarchy/agent-local/data")):
+  fallback_text = a.render_container("paired", paired, same_rt, paired["variant"][0], {"model": "model"}, pair_gpu, "b" * 16)
+check("the pair unit mounts rank 0 from the fallback data root", f"Volume=%h/.local/state/omarchy/agent-local/data/models/paired/{'b' * 16}.rank0:/state" in fallback_text)
 _, same_argv, _, _ = a.head_argv(same_rt, paired, paired["variant"][0], {"model": "model"}, "paired")
 check("rank 1's default command is the head's, bound to loopback", same_argv[-4:] == ["--host", "127.0.0.1", "--port", str(a.port_for("paired"))] and same_argv[:2] == ["server", "serve"])
 # Each rank gets its own link settings, and rank 1 the head's command inside the same restrictions.
@@ -592,7 +688,8 @@ setup = {"schema": 1, "recipe_id": "paired", "runtime": same_rt, "recipe": paire
 a.write_pair_setup(setup)
 here = {"addr": "10.99.1.1", "dev": "enp1", "hcas": ["rocep1", "roceP2"], "gid": "5"}
 there = {"addr": "10.99.1.2", "dev": "enp1", "hcas": ["rocep1", "roceP2"], "gid": "3"}
-with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom") as headroom, patch.object(a, "pair_ssh") as ssh, patch.object(a, "pair_limits") as limits, patch.object(a, "pair_python"):
+with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom") as headroom, patch.object(a, "pair_ssh") as ssh, patch.object(a, "pair_limits") as limits, patch.object(a, "pair_python"), \
+     patch.object(a, "peer_data_dir", return_value="/home/bob/.local/state/omarchy/agent-local/data"):
   a.pair_worker_start("paired")
 head_env = dict(line.split("=", 1) for line in Path(a.pair_env_path("paired")).read_text().splitlines())
 worker = shlex.split(ssh.call_args.args[1])
@@ -603,8 +700,8 @@ check("rank 1 starts on the peer as its user, with the head's command and the sa
       ssh.call_args.args[0] == "bob@10.99.1.2" and headroom.called
       and limits.called and all(flag in worker for flag in ("--read-only", "no-new-privileges", "/dev/infiniband", "f" * 64))
       and worker[worker.index("--cap-drop") + 1] == "all"
-      and f"/home/bob/.local/share/omarchy/agent-local/models/paired/{'e' * 16}:/models:ro" in worker
-      and f"/home/bob/.local/share/omarchy/agent-local/models/paired/{'e' * 16}.rank1:/state" in worker
+      and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}:/models:ro" in worker
+      and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}.rank1:/state" in worker
       and worker[worker.index("f" * 64) + 1:][:2] == ["server", "serve"] and worker[-4:] == ["--host", "127.0.0.1", "--port", str(a.port_for("paired"))], repr(worker))
 os.unlink(a.pair_setup_path("paired"))
 # Setup copies the image (only when the peer lacks it) and the file set, and makes both ranks' state folders.
@@ -613,13 +710,17 @@ def fake_run(argv, **kwargs):
   ran.append(argv)
   return SimpleNamespace(returncode=0, stdout="f" * 64 + "\n", stderr="")
 manifest = {"fileset": "e" * 16}
+local_data = str(Path(os.environ["HOME"]) / ".local/state/omarchy/agent-local/data")
+peer_data = "/home/bob/.local/state/omarchy/agent-local/data"
 with patch.object(a.subprocess, "run", side_effect=fake_run), patch.object(a.subprocess, "Popen") as save, \
-     patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as ssh, patch.object(a, "load_installing", return_value=None):
+     patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as ssh, patch.object(a, "load_installing", return_value=None), \
+     patch.object(a, "data_dir", return_value=local_data), patch.object(a, "peer_data_dir", return_value=peer_data):
   a.pair_setup("paired", manifest, same_rt, {"peer": "bob@10.99.1.2", "host": "spark2", "home": "/home/bob"})
 rsync = next(argv for argv in ran if argv[0] == "rsync")
 check("setup records the peer and the image by ID", manifest["pair"] == {"peer": "bob@10.99.1.2", "host": "spark2", "home": "/home/bob", "image_id": "f" * 64})
-check("setup copies the file set to the peer, not an image it already has", not save.called and rsync[-1] == f"bob@10.99.1.2:/home/bob/.local/share/omarchy/agent-local/models/paired/{'e' * 16}/")
-check("setup makes both ranks' state folders", Path(a.rank_dir("paired", "e" * 16, 0)).is_dir() and any(f"{'e' * 16}.rank1" in call.args[1] for call in ssh.call_args_list))
+check("setup copies the file set to the peer's data root, not an image it already has", not save.called and rsync[-1] == f"bob@10.99.1.2:{peer_data}/models/paired/{'e' * 16}/")
+check("setup makes both ranks' state folders under the data roots", Path(local_data, "models", "paired", f"{'e' * 16}.rank0").is_dir()
+      and any(f"{peer_data}/models/paired/{'e' * 16}.rank1" in call.args[1] for call in ssh.call_args_list))
 # Prepared files are a generation per image and prepare command, so an update never rewrites the running setup's.
 updated = dict(pair_rt, image=pair_rt["image"].replace("a" * 64, "b" * 64))
 check("a runtime update prepares into its own generation", a.rank_folder("e" * 16, 0, pair_rt) != a.rank_folder("e" * 16, 0, updated) and a.rank_folder("e" * 16, 0, same_rt) == "e" * 16 + ".rank0")
@@ -636,14 +737,16 @@ def fake_prepare(argv, **kwargs):
   ran.append(argv)
   return SimpleNamespace(returncode=0, stdout="f" * 64 + "\n", stderr="")
 with patch.object(a.subprocess, "run", side_effect=fake_prepare), patch.object(a.subprocess, "Popen"), \
-     patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None):
+     patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None), \
+     patch.object(a, "peer_data_dir", return_value=peer_data):
   a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"})
 prepares = [argv for argv in ran if any(word == "prep" or " prep " in word for word in argv)]
 check("prepare runs for rank 0 here and rank 1 on the peer, without network",
       len(prepares) == 2 and prepares[0][-3:] == ["prep", "0", "2"] and "none" in prepares[0]
       and "prep 1 2" in " ".join(prepares[1]) and "--network none" in " ".join(prepares[1]), repr(prepares))
 with patch.object(a.subprocess, "run", side_effect=lambda argv, **k: SimpleNamespace(returncode=1 if "prep" in argv else 0, stdout="f" * 64, stderr="")), \
-     patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None):
+     patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None), \
+     patch.object(a, "peer_data_dir", return_value=peer_data):
   raises("a failed prepare stops the setup", lambda: a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"}), "Preparing rank 0")
 # Disk for the prepared files is checked on both Sparks before anything is written, and
 # prepare containers carry names remove can stop.
@@ -656,14 +759,16 @@ served.mkdir(parents=True, exist_ok=True)
 ran.clear()
 with patch.object(a.subprocess, "run", side_effect=fake_prepare), patch.object(a, "load_installing", return_value=None), \
      patch.object(a.shutil, "disk_usage", return_value=SimpleNamespace(free=500 * 2**30)), \
+     patch.object(a, "peer_data_dir", return_value=peer_data), \
      patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="%d\n0\n" % (50 * 2**30), stderr="")) as disk:
   raises("a peer without room for the files and prepared inputs stops setup first", lambda: a.pair_setup("paired", {"fileset": "e" * 16, "files": [{"size": 10 * 2**30}]}, big, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"}), "spark2 has 50 GiB free")
 measured = disk.call_args_list[0].args[1].split("du -sbc ", 1)[1].split(" 2>")[0]
 check("the peer credits only the file set and the current generation as already there",
-      shlex.split(measured) == [f"/home/bob/.local/share/omarchy/agent-local/models/paired/{'e' * 16}", a.rank_dir("paired", "e" * 16, 1, "/home/bob", big)], measured)
+      shlex.split(measured) == [f"{peer_data}/models/paired/{'e' * 16}", a.rank_dir("paired", "e" * 16, 1, peer_data, big)], measured)
 check("nothing is prepared or copied when the disk check fails", not [argv for argv in ran if "prep" in argv or argv[:1] == ["rsync"]], repr(ran))
 check("prepare containers are named for their recipe and rank", "--name" in prepares[0] and a.prepare_name("paired", 0) in prepares[0] and a.prepare_name("paired", 1) in " ".join(prepares[1]))
-with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as local, patch.object(a, "pair_ssh") as remote, patch.object(a, "known_models", return_value=[]):
+with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as local, patch.object(a, "pair_ssh") as remote, patch.object(a, "known_models", return_value=[]), \
+     patch.object(a, "peer_data_dir", return_value=peer_data):
   a.pair_remove({"recipe_id": "paired", "pair": {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob", "image_id": "c" * 64}})
 check("remove stops a prepare a cancelled setup left running, here and on the peer",
       any(call.args[0] == ["podman", "rm", "-f", a.prepare_name("paired", 0)] for call in local.call_args_list) and a.prepare_name("paired", 1) in remote.call_args.args[1])
@@ -1357,6 +1462,25 @@ with patch.dict(os.environ, {"HF_TOKEN": "hf_secret_value", "OMARCHY_LOCAL_AI_CA
 check("a detached setup never puts the token on a command line", not any("hf_secret_value" in arg for arg in argv) and "--setenv=HF_TOKEN" in argv and env["HF_TOKEN"] == "hf_secret_value")
 check("a detached setup gets the catalog as an absolute path", env["OMARCHY_LOCAL_AI_CATALOG"] == os.path.abspath("relative/catalog"))
 a.clear_installing(rid)
+detach_cat = SimpleNamespace(
+  recipes={"big-vid": dict(kind="video", runtime="amd-rt", hardware=[{"gpu": "amd-gfx1103", "ram_class": 64, "measured": "m.toml"}], variant=[{"ctx": 4096, "peak_ram_gib": 38, "peak_gpu_gib": 38}])},
+  runtimes={"amd-rt": {"gpus": ["amd"]}},
+  best={"class": [{"gpu": "amd-gfx1103", "ram_class": 64, "recipes": ["big-vid"], "videos": ["big-vid"]}]},
+  user={},
+)
+detach_prof = {"platform": "x86", "ram_gib": 64, "ram_class": 64, "gpus": [
+  {"vendor": "amd", "family": "amd-gfx1103", "render_node": "/dev/dri/renderD128", "unified": True, "memory_gib": 54.4},
+  {"vendor": "amd", "family": "amd-gfx1100", "render_node": "/dev/dri/renderD129", "unified": False, "memory_gib": 24.0},
+]}
+with patch.object(a, "load_catalog", return_value=detach_cat), patch.object(a, "machine_profile", return_value=detach_prof), \
+     patch.object(a, "load_measurement", return_value={}), patch.object(a, "raise_gpu_memory"), \
+     patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=3)), patch.object(a, "load_model", return_value=None), \
+     patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+  a.cmd_use(["best", "video", "--detach"])
+  argv = run.call_args.args[0]
+check("use best --detach preserves the resolved GPU and variant context",
+      ["use", "big-vid", "--ctx", "4096", "--gpu", "amd-gfx1103"] == argv[-6:], " ".join(argv))
+a.clear_installing("big-vid")
 
 # Refresh shares one catalog/profile across both caches.
 with patch.object(a, "load_catalog", return_value=cat) as load, patch.object(a, "machine_profile", return_value=profile) as machine, patch.object(a, "known_models", return_value=[]), patch.object(a, "running_models", return_value=set()):
