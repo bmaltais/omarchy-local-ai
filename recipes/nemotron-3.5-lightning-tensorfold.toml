@@ -13,8 +13,7 @@ args = ["--max-tokens", "16384"]
 
 [[hardware]]
 gpu = "nvidia-rtx3090"
-vram_class = 24
-measured = "measurements/nemotron-3.5-lightning-tensorfold-rtx3090-24.toml"
+measured = "measurements/nemotron-3.5-lightning-tensorfold-rtx3090.toml"
 
 [[artifacts]]
 repo = "TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit"

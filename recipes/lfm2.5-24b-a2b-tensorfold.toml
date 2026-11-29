@@ -6,8 +6,7 @@ architecture = "moe"
 
 [[hardware]]
 gpu = "nvidia-rtx3090"
-vram_class = 24
-measured = "measurements/lfm2.5-24b-a2b-tensorfold-rtx3090-24.toml"
+measured = "measurements/lfm2.5-24b-a2b-tensorfold-rtx3090.toml"
 
 # LiquidAI's MLX affine 4-bit, group-64 export. The server loads the directory. Liquid AI's LFM Open License v1.0
 # allows commercial use only for an organization under US$10 million in annual revenue (the LICENSE file in the repo).

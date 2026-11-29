@@ -51,11 +51,11 @@ The real records are the examples and source of values:
 | Path | Rules |
 | --- | --- |
 | [catalog.toml](../catalog.toml) | The catalog schema, 1. |
-| [recipes/](../recipes/) | Name, runtime, pinned artifacts, measured hardware, context variants, sampling and optional server arguments. `kind` is `text` (the default: chat models for the agents) `image` (image generation, whose variants may omit `ctx`), `video` (clips) or `music` (songs; `vocals = false` marks an instrumental-only model), which run like image models. Vendor names the panel logo; architecture is `dense` or `moe`; `input` is `["text"]` (the default) or `["text", "image"]`, which the agent overlays declare so agents can send screenshots. `experimental = true` keeps a recipe for trying by name: `list` and the panel leave it out until it's set up (`list --experimental` shows it), `use <recipe>` says so, and `best.toml` can't recommend it. It needs the same pinned image, review and measurement as any other. |
+| [recipes/](../recipes/) | Name, runtime, pinned artifacts, measured hardware, context variants, sampling and optional server arguments. `kind` is `text` (the default: chat models for the agents) `image` (image generation, whose variants may omit `ctx`), `video` (clips) or `music` (songs; `vocals = false` marks an instrumental-only model), which run like image models. Vendor names the panel logo; architecture is `dense` or `moe`; `input` is `["text"]` (the default) or `["text", "image"]`, which the agent overlays declare so agents can send screenshots. `experimental = true` keeps a recipe for trying by name: `list` and the panel leave it out until it's set up (`list --experimental` shows it), `use <recipe>` says so, and `best.toml` can't recommend it. It needs the same pinned image, review and measurement as any other. `retired = true` marks a recipe no longer offered, kept so a setup of it keeps working: `list` and the panel leave it out the same way (`list --retired` shows it), and `best.toml` can't recommend it. A recipe is one or the other, not both. |
 | [runtimes/](../runtimes/) | Digest-pinned image, `gpus` (the vendors, `amd`, `intel` or `nvidia`, GPU classes such as `amd-strix-halo`, or `["cpu"]` for CPU-only runtimes with no GPU devices, each reachable through its devices), tier, port, command, standard input mappings, reserved options, nonempty `health.probe` argv and `api` (`openai`, the default, `sdcpp`, `acestep` or `sa3`), which selects the post-start check; an `openai` runtime must map `alias`. A paired runtime adds `listen` (its bind flags), `@PORT@` in its probe and a `[pair]` table: `nodes = 2`, `master_port`, optional `prepare` and `worker` commands (without one, rank 1 runs the head's own invocation, for servers that compare the ranks' arguments), an optional served `model` under `/prepared`, an optional `state` path where each rank's folder is mounted writable for the server's caches (else read-only at `/prepared`), and `env`, `head_env` and `worker_env` (any names but the link's `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA` and `NCCL_IB_GID_INDEX`, which the engine sets), whose values may hold `@RANK@`, `@WORLD@`, `@MASTER_ADDR@`, `@MASTER_PORT@`, `@CTX@`, `@RDMA_DEVICES@`, `@GID_INDEX@` and `@SOCKET_IFNAME@`. |
 | [reviews/](../reviews/) | Third-party image digest, publisher, reviewer, date, license URL/hash and checked properties. |
-| [measurements/](../measurements/) | Speed and memory on one machine class, the evidence `best.toml` recommends by, artifact identities, context, memory, load time and short, long and code-edit prompt timings; for an image model, seconds per image at a size and step count instead. |
-| [best.toml](../best.toml) | Unique classes requiring `gpu` and one of `ram_class` or `vram_class`, with an ordered list of measured text recipes (`recipes`) and optionally of measured image models (`images`), each holding only its kind. |
+| [measurements/](../measurements/) | Speed and memory per chip, the evidence `best.toml` recommends by, artifact identities, context, memory, load time and short, long and code-edit prompt timings; for an image model, seconds per image at a size and step count instead. |
+| [best.toml](../best.toml) | Unique classes requiring `gpu` and exactly one of `ram_class` (unified GPUs) or `vram_class` (discrete NVIDIA GPUs), with ordered lists of models measured on that GPU class, each holding only its kind: text recipes (`recipes`), image models (`images`), video models (`videos`) and music models (`music`). A class needs at least one; a machine too small for any text model may list only the others. A machine with no list of a kind at its own class takes it from the nearest smaller class of the same GPU that has one. |
 
 IDs contain lowercase alphanumeric components separated by single dots or hyphens.
 Artifact repositories are `owner/name`, revisions are 40-hex commits, and files,
@@ -81,24 +81,20 @@ rejected. `validate <catalog-dir>` checks the records and referenced evidence;
 
 ## Lifecycle
 
-`use best <kind>` (`text`, `image`, `video` or `music`) matches the GPU class and its memory class, tries the
+`use best <kind>` (`text`, `image`, `video` or `music`) matches the GPU class and memory class (`ram_class` for unified GPUs, `vram_class` for discrete NVIDIA GPUs; or, for a kind that class doesn't list, the nearest smaller memory class that does), tries the
 class's recipes of that kind (`recipes` for text, else `images`, `videos` or `music` in `best.toml`)
 in order; `use best` alone lists each kind's pick for this machine and sets nothing up. It checks that the runtime runs on the GPU and that the recipe fits, and
 chooses the largest fitting context, and at the same context the variant with the larger memory peak that fits.
 A GPU class is its family, except that the N1x (`nvidia-n1x`) shares the GB10's (`nvidia-gb10`): the same
-chip, so what either can run depends only on memory. Measurements keep the family they ran on. `use <recipe>` supports `--ctx`, `--gpu`,
+chip, so what either can run depends only on memory. Discrete NVIDIA GPUs are detected through `nvidia-smi` on non-unified platforms and report free VRAM from the driver; unified AMD iGPUs with fewer than 8 Compute Units (such as 2-CU display iGPUs like the Radeon 610M) are excluded. When a machine has multiple GPUs, pairs outrank single nodes and discrete GPUs outrank integrated ones regardless of GTT size. Measurements keep the family they ran on. `use <recipe>` supports `--ctx`, `--gpu`,
 `--seed`. Two questions decide which recipes a machine is offered (`list`'s `available`): whether
 the runtime's image works on the GPU (its `gpus`) and whether a variant fits the GPU's memory and
 RAM. A measurement on the machine's class is not needed; it gives the panel speeds to show, and
 `best.toml`, kept by hand and only for measured classes, decides what is recommended. Admission
 also checks current free RAM and GPU memory and reserves 8 GiB for the desktop.
-A discrete NVIDIA GPU (an RTX 3090, say) is its own family, `nvidia-rtx3090`, named from `nvidia-smi`, and
-its memory class is its VRAM rounded up to 8, 12, 16, 24, 32, 48, 80 or 96 GB: a `[[hardware]]` or `[[class]]`
-entry for it says `vram_class = 24`, not `ram_class`. System RAM then only has to hold the recipe's
-`peak_ram_gib`, which admission checks beside the VRAM. Unified-memory GPUs (GB10, N1x, Strix) keep `ram_class`.
-A model set up on a discrete card is bound to it by its `nvidia-smi` UUID, both in its container and in
-every later start's memory check, so a renumbering or a second card of the same family can't split the two;
-`--gpu` takes a UUID as well as a family.
+A model set up on a discrete NVIDIA card remembers the card's `nvidia-smi` UUID: its container gets only
+that card, and every later start, update and memory check uses the same one, so a renumbering or a second
+card of the same family can't split the two. `--gpu` takes a UUID as well as a family.
 An Intel GPU is integrated graphics on the `xe` kernel driver (Lunar Lake and newer), named by
 `INTEL_FAMILIES` or else `intel-xe-<device id>`, addressing
 three quarters of RAM up to the kernel's `ttm.pages_limit`; `use` raises that limit as it does for a unified AMD GPU, so a model fits by the three quarters. Memory a GPU driver freed and still
@@ -257,8 +253,8 @@ log from the peer. Transition timestamps are Unix milliseconds. Pending activati
 the current manifest's observations until the new setup has been measured.
 
 `list.json` rows contain `id`, `kind`, `name`, `runtime`, `tier`, `publisher`,
-`vendor`, `architecture`, `installed`, `experimental`, `available`, `reason`, `best`, `active`,
-`memory_gib`, `context`, `decode_tok_s` and `prefill_tok_s`. An experimental recipe has a row only
+`vendor`, `architecture`, `installed`, `experimental`, `retired`, `available`, `reason`, `best`, `active`,
+`memory_gib`, `context`, `decode_tok_s` and `prefill_tok_s`. An experimental or retired recipe has a row only
 once it's set up. `best` marks the
 recommendation of the row's kind: the class's first fitting text recipe and, apart from it,
 its first fitting image model. Unavailable variants have null memory/context, as image models

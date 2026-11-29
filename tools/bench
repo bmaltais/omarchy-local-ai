@@ -12,7 +12,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
-from agent_local import (LocalError, resolve_model, key_path, choose_gpu, machine_profile,
+from agent_local import (LocalError, resolve_model, key_path, manifest_gpu, machine_profile,
                          free_memory, say, meminfo, gib, _read, endpoint, write_atomic, manifest_kind, UNIT_PREFIX)
 
 
@@ -216,7 +216,7 @@ def cmd_bench(argv):
   with open(key_path()) as handle:
     key = handle.read().strip()
   rid = active["recipe_id"]
-  gpu = choose_gpu(machine_profile(), active["gpu"])
+  gpu = manifest_gpu(machine_profile(), active)
   low_ram, low_gpu = [free_memory(gpu)[0]], [free_memory(gpu)[1]]
   # A unified NVIDIA GPU has no memory counter of its own, but its driver counts by process.
   held = [0]
