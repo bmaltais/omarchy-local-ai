@@ -1,12 +1,12 @@
 # Inkling 2 Small across two DGX Sparks: oracle9i88/inkling2-exl3 (0xSero's Inkling-2 overlay for exllamav3 v1.6.6,
-# with the two-Spark server) on NVIDIA's PyTorch container, built by images/inkling2-exl3. Each rank holds half of
+# with the two-Spark server) on Ubuntu 24.04 with PyTorch cu132, built by images/inkling2-exl3. Each rank holds half of
 # every layer's experts and they exchange over NCCL on the ConnectX-7 cable's RoCE ports; rank 0 here serves an
 # OpenAI-compatible API with streaming, reasoning, tool calls and images. torchrun takes the rank and the rendezvous
 # from its PET_* variables. The server checks no key, so on rank 0 the image's Caddy answers on the model's port,
 # refuses any request without the key in I2_API_KEY and streams the rest to the server on loopback.
-image = "ghcr.io/omacom/omarchy-local-ai/inkling2-exl3@sha256:8a5c08b9d3c27113eb86e5581b148f745abde6466a8aa1be7df87cd1f67de89b"
+image = "ghcr.io/omacom/omarchy-local-ai/inkling2-exl3@sha256:7d054ab7b0bf44319987647a551d2bdacfc8d5035ed4f25bd6bd7ea04921e953"
 tier = "third-party"
-review = "reviews/inkling2-exl3-8a5c08b9d3c2.toml"
+review = "reviews/inkling2-exl3-7d054ab7b0bf.toml"
 port = 18100
 command = ["serve"]
 listen = { host = "--host", port = "--port" }

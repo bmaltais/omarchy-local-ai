@@ -123,15 +123,15 @@ def apply_cfg(x, t, v_cond, v_uncond, cfg, apg=1.0):
 
 
 def encode_mp3(audio: np.ndarray, bitrate_kbps: int = DEFAULT_BITRATE) -> bytes:
-  """Encode (2, T) float32 stereo audio in [-1, 1] at 44.1 kHz to MP3 bytes via ffmpeg."""
+  """Encode (2, T) float32 stereo audio in [-1, 1] at 44.1 kHz to MP3 bytes via lame."""
   clipped = np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0)
   pcm = np.ascontiguousarray(np.rint(clipped * 32767.0).astype("<i2").T)
   proc = subprocess.run(
     [
-      "ffmpeg", "-v", "error",
-      "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-i", "pipe:0",
-      "-codec:a", "libmp3lame", "-b:a", f"{int(bitrate_kbps)}k",
-      "-f", "mp3", "pipe:1",
+      "lame", "--silent",
+      "-r", "-s", f"{SAMPLE_RATE / 1000.0:g}", "--bitwidth", "16", "--signed", "--little-endian",
+      "-m", "j", "--cbr", "-b", str(int(bitrate_kbps)),
+      "-", "-",
     ],
     input=pcm.tobytes(),
     stdout=subprocess.PIPE,
@@ -139,7 +139,7 @@ def encode_mp3(audio: np.ndarray, bitrate_kbps: int = DEFAULT_BITRATE) -> bytes:
     check=False,
   )
   if proc.returncode != 0 or not proc.stdout:
-    raise RuntimeError(f"ffmpeg failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    raise RuntimeError(f"lame failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
   return proc.stdout
 
 

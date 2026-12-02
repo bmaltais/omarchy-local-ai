@@ -20,6 +20,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from types import SimpleNamespace
@@ -201,6 +202,10 @@ with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "pages-limit")):
   check("the kernel's page limit caps what an Intel GPU addresses", a.intel_gpus(64, str(drm))[0]["memory_gib"] == 32)
 with patch.object(a, "meminfo", return_value={"MemAvailable": 20 * 2**30, "GPUReclaim": 28 * 2**30, "GPUActive": 2 * 2**30}):
   check("memory a GPU driver pooled counts as free, and what it holds as used", a.free_memory(arc[0]) == (48, 46))
+(drm / "devices" / "0000:00:02.0" / "device").write_text("0x64a0\n")
+with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "no-limit")):
+  arc140v = a.intel_gpus(32, str(drm))
+check("an Arc 140V (Lunar Lake 0x64a0) is named intel-arc-140v", [(g["family"], g["memory_gib"]) for g in arc140v] == [("intel-arc-140v", 24)])
 (drm / "devices" / "0000:00:02.0" / "device").write_text("0x6420\n")
 with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "no-limit")):
   lunar = a.intel_gpus(64, str(drm))
@@ -281,6 +286,33 @@ nv_cg = Path(os.environ["HOME"]) / "nv-cg"
 with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="424242, 4096\n999999, 8192\n")):
   check("held_bytes includes discrete NVIDIA VRAM held by processes in the cgroup",
         a.held_bytes("/unit", str(nv_cg), str(nv_cg / "no-proc")) == 5 * 2**30)
+  check("held_vram_bytes reports only discrete NVIDIA VRAM held by processes in the cgroup",
+        a.held_vram_bytes("/unit", str(nv_cg)) == 4 * 2**30)
+
+# Discrete GPU list and status records report VRAM rather than host RAM.
+dgpu_profile = {"platform": "x86", "ram_gib": 128.0, "ram_class": 128, "gpus": [nv_cards[1]]}
+dgpu_cat = SimpleNamespace(
+  root=str(shared), user={},
+  recipes={"music-dgpu": {
+    "name": "Music", "kind": "music", "runtime": "cuda-x86",
+    "hardware": [{"gpu": "nvidia-rtx4090", "measured": "gb10.toml"}],
+    "artifacts": [artifact], "variant": [{"peak_ram_gib": 4, "peak_gpu_gib": 8}],
+  }},
+  runtimes={"cuda-x86": dict(runtime, gpus=["nvidia-discrete"], compute_caps=["8.6", "8.9", "12.0+"], run={"devices": ["cdi-nvidia"]})},
+  best={"class": [{"gpu": "nvidia-rtx4090", "vram_class": 24, "music": ["music-dgpu"]}]},
+)
+dgpu_rows = a.recipe_listing(dgpu_cat, dgpu_profile)
+check("recipe_listing reports peak_gpu_gib and memory_kind=vram on a discrete GPU",
+      len(dgpu_rows) == 1 and dgpu_rows[0]["memory_gib"] == 8 and dgpu_rows[0]["memory_kind"] == "vram", str(dgpu_rows))
+with patch.object(a, "_nvidia_smi", return_value=["16384"]), patch.object(a, "meminfo", return_value={"MemTotal": 128 * 2**30, "MemAvailable": 100 * 2**30}):
+  dgpu_status = a.status_record(dgpu_cat, dgpu_profile)
+check("status_record reports vram_total_gib, vram_free_gib and vram_device on a discrete NVIDIA GPU",
+      dgpu_status.get("vram_total_gib") == 24.0
+      and dgpu_status.get("vram_free_gib") == 16.0
+      and dgpu_status.get("vram_device") == "GPU-2222", str(dgpu_status))
+check("gpu_used_gib uses peak_gpu_gib for media models and observed gpu_used_gib for text models",
+      a.gpu_used_gib({"recipe": {"kind": "music"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 8}, "observed": {"gpu_used_gib": 0.2}}) == 8
+      and a.gpu_used_gib({"recipe": {"kind": "text"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3}, "observed": {"gpu_used_gib": 22.9}}) == 22.9)
 
 cdi_rt = {"run": {"devices": ["cdi-nvidia"]}}
 check("device_lines binds the selected discrete NVIDIA card by UUID and keeps all for unified NVIDIA",
@@ -304,6 +336,28 @@ check("best entries require exactly one of ram_class or vram_class, and hardware
 check("a runtime runs on the vendors and classes it lists, and no other",
       a.runtime_supports(dict(runtime, gpus=["intel"]), lunar[0]) and a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), arc[0])
       and not a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), lunar[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), arc[0]))
+check("nvidia-discrete matches discrete NVIDIA GPUs without matching unified NVIDIA, AMD or Intel",
+      a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), nv_cards[0])
+      and a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), nv_cards[1])
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), {"vendor": "nvidia", "family": "nvidia-gb10", "unified": True})
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), {"vendor": "nvidia", "family": "nvidia-n1x", "unified": True})
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), dgpu_card)
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), arc[0]))
+cuda_caps_rt = dict(runtime, gpus=["nvidia-discrete"], compute_caps=["8.6", "8.9", "12.0+"], run={"devices": ["cdi-nvidia"]})
+check("compute_caps gates CUDA runtimes to the architectures their kernels support",
+      a.runtime_supports(cuda_caps_rt, nv_cards[0])
+      and a.runtime_supports(cuda_caps_rt, nv_cards[1])
+      and a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-rtx3090", "unified": False, "compute_cap": "8.6"})
+      and a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-rtx6090", "unified": False, "compute_cap": "12.1"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-quadro-rtx6000", "unified": False, "compute_cap": "7.5"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-a100", "unified": False, "compute_cap": "8.0"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-h100", "unified": False, "compute_cap": "9.0"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-unknown", "unified": False}))
+check("validate_runtime checks compute_caps format and requires cdi-nvidia",
+      not a.validate_runtime("cuda-x86", cuda_caps_rt)
+      and any("compute_caps" in e for e in a.validate_runtime("cuda-x86", dict(cuda_caps_rt, compute_caps=[])))
+      and any("compute_caps" in e for e in a.validate_runtime("cuda-x86", dict(cuda_caps_rt, compute_caps=["sm_86"])))
+      and any("compute_caps" in e for e in a.validate_runtime("intel-rt", dict(runtime, gpus=["intel"], compute_caps=["8.6"]))))
 check("a recipe nobody measured on this machine is available when its runtime runs here and it fits",
       a.compatibility(SimpleNamespace(recipes={"model": recipe}, runtimes={"server": dict(runtime, gpus=["intel"])}), "model", profile, arc[0])[0] is not None)
 check("a runtime's gpus must be vendors or GPU classes its devices reach",
@@ -316,6 +370,111 @@ check("GPU peak exceeding capacity does not fit", not a.fits(dict(variant, peak_
 check("RAM fit preserves desktop reserve", not a.fits(dict(variant, peak_ram_gib=57), profile, gpu, "model")[0])
 with patch.object(a, "free_memory", return_value=(1, 1)), patch.object(a, "top_memory_users", return_value="browser (12 GiB), editor (4 GiB)"), patch.object(a.time, "sleep"):
   raises("headroom failure lists largest memory users", lambda: a.check_headroom(variant, gpu), "browser (12 GiB), editor (4 GiB)")
+
+# make_room stops only the running models holding enough memory in the short pool.
+nv_gpu = {"vendor": "nvidia", "family": "nvidia-rtx5090-laptop", "memory_gib": 24, "unified": False, "nvidia_uuid": "GPU-1"}
+nv_profile = {"gpus": [nv_gpu], "ram_gib": 128}
+h3_var = {"peak_ram_gib": 8, "peak_gpu_gib": 21.8}
+props_map = {
+  "flux2": {"ActiveState": "active", "ControlGroup": "/flux2"},
+  "z": {"ActiveState": "active", "ControlGroup": "/z"},
+  "ace": {"ActiveState": "active", "ControlGroup": "/ace"},
+  "h3": {"ActiveState": "inactive", "ControlGroup": ""},
+}
+vram_map = {"/flux2": int(8.1 * 2**30), "/z": int(10.7 * 2**30), "/ace": 0}
+seen_devices = []
+def fake_vram(cg, device=None):
+  seen_devices.append(device)
+  return vram_map[cg] if device in (None, "GPU-1") else 0
+with (patch.object(a, "free_memory", return_value=(108.0, 4.7)),
+      patch.object(a, "known_models", return_value=list(props_map)),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: props_map[rid]),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "held_vram_bytes", side_effect=fake_vram),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights") as evict):
+  check("make_room on discrete NVIDIA stops only VRAM holders on the selected GPU (skipping idle 0 GiB model)",
+        a.make_room(h3_var, nv_gpu, nv_profile, keep="h3")
+        and [c.args[0] for c in stop.call_args_list] == ["z", "flux2"]
+        and seen_devices == ["GPU-1", "GPU-1", "GPU-1"]
+        and evict.called)
+with (patch.object(a, "free_memory", return_value=(108.0, 14.0)),
+      patch.object(a, "known_models", return_value=list(props_map)),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: props_map[rid]),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "held_vram_bytes", side_effect=fake_vram),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room picks the smallest single holder that frees enough VRAM",
+        a.make_room(h3_var, nv_gpu, nv_profile, keep="h3")
+        and [c.args[0] for c in stop.call_args_list] == ["flux2"])
+with (patch.object(a, "free_memory", return_value=(108.0, 1.0)),
+      patch.object(a, "known_models", return_value=list(props_map)),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: props_map[rid]),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "held_vram_bytes", side_effect=fake_vram),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room stops nothing when even stopping every model wouldn't free enough",
+        not a.make_room(h3_var, nv_gpu, nv_profile, keep="h3") and not stop.called)
+with (patch.object(a, "free_memory", return_value=(4.0, 24.0)),
+      patch.object(a, "known_models", return_value=["nv_model"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/nv"}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 20}}),
+      patch.object(a, "held_bytes", return_value=21 * 2**30),
+      patch.object(a, "held_vram_bytes", return_value=20 * 2**30),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room does not count discrete NVIDIA VRAM toward a CPU model's RAM gap",
+        not a.make_room({"peak_ram_gib": 10, "peak_gpu_gib": 0}, {"vendor": "cpu", "memory_gib": 0, "unified": True}, nv_profile, keep="cpu")
+        and not stop.called)
+with (patch.object(a, "free_memory", return_value=(10.0, 10.0)),
+      patch.object(a, "known_models", return_value=["qwen", "z"]),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {"ActiveState": "active", "ControlGroup": f"/{rid}"} if rid == "qwen" else {"ActiveState": "inactive", "ControlGroup": ""}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 40}}),
+      patch.object(a, "held_bytes", return_value=40 * 2**30),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room stops unified-memory holders when RAM/GPU pool is short",
+        a.make_room({"peak_ram_gib": 14, "peak_gpu_gib": 14}, gpu, profile, keep="z")
+        and [c.args[0] for c in stop.call_args_list] == ["qwen"])
+with (patch.object(a, "free_memory", return_value=(4.0, 4.0)),
+      patch.object(a, "known_models", return_value=["small", "both"]),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {"ActiveState": "active", "ControlGroup": f"/{rid}"}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 5}}),
+      patch.object(a, "held_vram_bytes", side_effect=lambda cg, device=None: (4 if cg == "/small" else 5) * 2**30),
+      patch.object(a, "held_bytes", side_effect=lambda cg: (5 if cg == "/small" else 10) * 2**30),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room prefers a single model covering both RAM and VRAM gaps",
+        a.make_room({"peak_ram_gib": 8, "peak_gpu_gib": 8}, nv_gpu, nv_profile, keep="target")
+        and [c.args[0] for c in stop.call_args_list] == ["both"])
+pair_gpu = dict(gpu, nodes=2, peer="spark-2", memory_gib=120)
+with (patch.object(a, "pair_limits"),
+      patch.object(a, "pair_python", return_value={"ram_available": 20 * 2**30}),
+      patch.object(a, "free_memory", return_value=(20.0, 20.0)),
+      patch.object(a, "known_models", return_value=["old_pair"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/old_pair"}),
+      patch.object(a, "load_model", return_value={"pair": {"nodes": 2, "peer": "spark-2"}, "variant": {"peak_gpu_gib": 80}}),
+      patch.object(a, "held_bytes", return_value=80 * 2**30),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room stops a running paired model on the same peer when switching to another paired model",
+        a.make_room({"peak_ram_gib": 80, "peak_gpu_gib": 80}, pair_gpu, {"gpus": [pair_gpu], "ram_gib": 128}, keep="new_pair")
+        and [c.args[0] for c in stop.call_args_list] == ["old_pair"])
+with (patch.object(a, "pair_limits"),
+      patch.object(a, "pair_python", return_value={"ram_available": 20 * 2**30}),
+      patch.object(a, "free_memory", return_value=(100.0, 100.0)),
+      patch.object(a, "known_models", return_value=["other_pair"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/other_pair"}),
+      patch.object(a, "load_model", return_value={"pair": {"nodes": 2, "peer": "spark-old"}, "variant": {"peak_gpu_gib": 80}}),
+      patch.object(a, "held_bytes", return_value=80 * 2**30),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room does not stop a paired model linked to a different peer to satisfy the new peer's gap",
+        not a.make_room({"peak_ram_gib": 80, "peak_gpu_gib": 80}, pair_gpu, {"gpus": [pair_gpu], "ram_gib": 128}, keep="new_pair")
+        and not stop.called)
+with patch.object(a.subprocess, "run", side_effect=lambda argv, **_: SimpleNamespace(returncode=0, stdout="123, 2048\n" if "-i" in argv and argv[argv.index("-i") + 1] == "GPU-1" else "123, 9999\n")):
+  check("_nvidia_compute_vram_bytes passes -i device to isolate per-GPU VRAM",
+        a._nvidia_compute_vram_bytes(["123"], device="GPU-1") == 2 * 2**30
+        and a._nvidia_compute_vram_bytes(["123"], device="GPU-2") == int(9999 * 2**20))
 
 # A 64 GB Strix Halo whose desktop holds 13 GiB: fit kept its reserve, so start needs only the peak.
 long_ctx = {"ctx": 262144, "peak_ram_gib": 42, "peak_gpu_gib": 40}
@@ -1411,6 +1570,82 @@ with tempfile.TemporaryDirectory() as fake_overlay:
   check("ensure_image clears its temp dir after pulling", not list(Path(a.data_dir(), "staging").glob("podman-pull-*")))
   a.clear_installing("puller")
 
+# ensure_image terminates podman and cleans its temp dir when cancelled mid-pull.
+with tempfile.TemporaryDirectory() as fake_overlay:
+  a.begin_installing("puller-cancel", {"name": "Puller Cancel"})
+  cancel_ev = threading.Event()
+  spawned_procs = []
+  def slow_popen(argv, **kwargs):
+    p = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+    spawned_procs.append(p)
+    return p
+  cancel_timer = threading.Timer(0.15, cancel_ev.set)
+  cancel_timer.start()
+  cancelled_ok = False
+  t0 = time.monotonic()
+  with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=1)), \
+       patch.object(a, "_podman_overlay_dir", return_value=fake_overlay), \
+       patch.object(a.subprocess, "Popen", side_effect=slow_popen):
+    try:
+      a.ensure_image("ghcr.io/example/img@sha256:" + "e" * 64, a.Progress(rid="puller-cancel"), expected_layers={"aaaaaaaaaaaa": 512}, rid="puller-cancel", cancel=cancel_ev)
+    except a._Cancelled:
+      cancelled_ok = True
+    finally:
+      cancel_timer.cancel()
+  elapsed = time.monotonic() - t0
+  child_terminated = len(spawned_procs) == 1 and spawned_procs[0].returncode is not None and spawned_procs[0].returncode < 0
+  check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and elapsed < 5.0 and child_terminated and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "", f"cancelled={cancelled_ok} elapsed={elapsed:.2f}s rc={spawned_procs[0].returncode if spawned_procs else None}")
+  a.clear_installing("puller-cancel")
+
+# _use_setup pulls the runtime image in parallel with missing weight downloads, and cancels the sibling on failure.
+missing_file = [{"repo": "org/m", "revision": "a" * 40, "path": "model.gguf", "dest": "model.gguf", "size": 1024, "sha256": "c" * 64, "license": "mit"}]
+barrier = threading.Barrier(2, timeout=3)
+def par_materialize(rid_, files_, roles_, seed_, prog_, cancel=None):
+  barrier.wait()
+  return "a" * 16
+def par_ensure_image(img_, prog_, expected_layers=None, rid=None, cancel=None):
+  barrier.wait()
+a.clear_installing(rid)
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=par_materialize), patch.object(a, "ensure_image", side_effect=par_ensure_image), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "unit_active", return_value=False), patch.object(a, "check_headroom", side_effect=a.LocalError(a.NOT_ENOUGH_MEMORY)), patch.object(a, "write_unit_files"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"), patch.object(a, "prune_filesets"):
+  check("_use_setup runs weight downloads and runtime image pull concurrently", a.cmd_use([rid]) == 0)
+a.clear_installing(rid)
+
+# If weights fail during a parallel setup, the runtime image pull is cancelled and the weights error surfaces.
+img_saw_cancel = threading.Event()
+def fail_weights(rid_, files_, roles_, seed_, prog_, cancel=None):
+  raise a.LocalError("HF exploded")
+def wait_cancel_img(img_, prog_, expected_layers=None, rid=None, cancel=None):
+  if cancel and cancel.wait(3):
+    img_saw_cancel.set()
+    raise a._Cancelled()
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=fail_weights), patch.object(a, "ensure_image", side_effect=wait_cancel_img), patch.object(a, "write_status"):
+  raises("parallel setup surfaces weights error when weights fail", lambda: a.cmd_use([rid]), "HF exploded")
+check("parallel setup cancels image pull when weights fail", img_saw_cancel.is_set())
+a.clear_installing(rid)
+
+# If the image pull fails during a parallel setup, weights are cancelled and the pull error surfaces.
+weights_saw_cancel = threading.Event()
+def wait_cancel_weights(rid_, files_, roles_, seed_, prog_, cancel=None):
+  if cancel and cancel.wait(3):
+    weights_saw_cancel.set()
+    raise a._Cancelled()
+  return "a" * 16
+def fail_img(img_, prog_, expected_layers=None, rid=None, cancel=None):
+  raise a.LocalError("GHCR exploded")
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=wait_cancel_weights), patch.object(a, "ensure_image", side_effect=fail_img), patch.object(a, "write_status"):
+  raises("parallel setup surfaces image pull error when pull fails", lambda: a.cmd_use([rid]), "GHCR exploded")
+check("parallel setup cancels weight downloads when image pull fails", weights_saw_cancel.is_set())
+a.clear_installing(rid)
+
+# Concurrent update_installing calls preserve distinct fields.
+a.begin_installing("racy", {"name": "Racy"})
+t1 = threading.Thread(target=lambda: [a.update_installing("racy", partials=["a.part"]) for _ in range(25)])
+t2 = threading.Thread(target=lambda: [a.update_installing("racy", pull_tmp="podman-pull-x") for _ in range(25)])
+t1.start(); t2.start(); t1.join(); t2.join()
+racy = a.load_installing("racy")
+check("concurrent update_installing preserves distinct fields", racy.get("partials") == ["a.part"] and racy.get("pull_tmp") == "podman-pull-x", repr(racy))
+a.clear_installing("racy")
+
 # A new attempt replaces a failed setup's record rather than inheriting it.
 a.begin_installing("retried", {"name": "Retried"})
 a.fail_installing("retried", "Download failed")
@@ -2470,6 +2705,33 @@ check("an image model's memory is its peak, not what its start took",
       a.memory_used_gib(dict(picture_manifest, observed={"load_seconds": 4, "ram_used_gib": -1.2})) == picture_variant["peak_ram_gib"])
 check("a text model's memory is what its start took",
       a.memory_used_gib({"recipe": recipe, "variant": {"peak_ram_gib": 40}, "observed": {"ram_used_gib": 38.2}}) == 38.2)
+discrete_profile = {"platform": "x86", "ram_gib": 125.2, "ram_class": 128, "gpus": [nv_cards[1]]}
+discrete_text_manifest = {"recipe": recipe, "gpu": nv_cards[1]["family"], "profile": discrete_profile,
+                          "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3},
+                          "observed": {"ram_used_gib": 1.9, "gpu_used_gib": 22.9}}
+discrete_img_manifest = {"recipe": picture, "gpu": nv_cards[1]["family"], "profile": discrete_profile,
+                         "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 12},
+                         "observed": {"ram_used_gib": 0.5, "gpu_used_gib": 0.0}}
+check("discrete GPU models report GPU VRAM in memory_used_gib when it exceeds host RAM",
+      a.memory_used_gib(discrete_text_manifest) == 22.9
+      and a.memory_used_gib(discrete_img_manifest) == 12)
+discrete_rt = dict(runtime, gpus=["nvidia-discrete"], run={"devices": ["cdi-nvidia"]})
+discrete_cat = SimpleNamespace(user=set(),
+  root=str(shared),
+  recipes={
+    "gpu-fit": dict(recipe, runtime="cuda", variant=[{"ctx": 131072, "peak_ram_gib": 4, "peak_gpu_gib": 23.3}],
+                    hardware=[{"gpu": nv_cards[1]["family"], "measured": "gb10.toml"}]),
+    "ram-offload": dict(recipe, name="Offload Model", runtime="cuda", variant=[{"ctx": 65536, "peak_ram_gib": 20, "peak_gpu_gib": 5}],
+                        hardware=[{"gpu": nv_cards[1]["family"], "measured": "gb10.toml"}]),
+  },
+  runtimes={"cuda": discrete_rt},
+  best={"class": [{"gpu": nv_cards[1]["family"], "vram_class": 24, "recipes": ["gpu-fit"]}]},
+)
+discrete_rows = {row["id"]: row for row in a.recipe_listing(discrete_cat, discrete_profile)}
+check("recipe_listing reports VRAM footprint as memory_gib and host RAM as ram_gib on discrete GPUs",
+      discrete_rows["gpu-fit"]["memory_gib"] == 23.3 and discrete_rows["gpu-fit"]["ram_gib"] == 4
+      and discrete_rows["ram-offload"]["memory_gib"] == 20 and discrete_rows["ram-offload"]["ram_gib"] == 20,
+      repr(discrete_rows))
 with patch.object(a, "unit_props", return_value={}), patch.object(a, "free_memory", return_value=(64, 48)):
   picture_row = a.model_record("picture", picture_manifest, profile)
   text_row = a.model_record("current", manifest, profile)

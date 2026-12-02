@@ -2,10 +2,11 @@ name = "Inkling 2 Small"
 runtime = "inkling2-exl3-pair"
 vendor = "thinkingmachines"
 architecture = "moe"
-# Slower than DeepSeek V4.1 Flash on the same pair (half the prefill, a third to half the decode) and behind it on
-# every coding benchmark both report, so it's kept for trying by name. It leads on search, tool use, pictures and
-# hallucination, by Thinking Machines' own numbers.
-experimental = true
+# No longer offered: replaced by inkling-2-small-tensorfold-pair, which runs the same model on TensorFold with
+# 3.7x faster long prefill (2,052 vs 561 tok/s), 63% faster short decode (51.1 vs 31.4 tok/s), 30% faster edit
+# decode (68.3 vs 52.5 tok/s), 2.3x faster load (196s vs 456s), and a 1.15 GB image (vs 6.3 GB). Kept so an
+# existing setup keeps working.
+retired = true
 # Screenshots and photos through the original vision tower, on rank 0.
 input = ["text", "image"]
 

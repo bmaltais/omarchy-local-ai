@@ -20,7 +20,19 @@ RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir \
       ai-edge-litert==2.4.0 \
       numpy==2.4.6 \
-      sentencepiece==0.2.3
+      sentencepiece==0.2.3 \
+ && rm -rf /opt/venv/bin/pip* \
+           /opt/venv/lib/python*/site-packages/pip* \
+           /opt/venv/lib/python*/site-packages/numpy/tests \
+           /opt/venv/lib/python*/site-packages/numpy/_core/tests \
+           /opt/venv/lib/python*/site-packages/numpy/f2py \
+           /opt/venv/lib/python*/site-packages/numpy/testing \
+           /opt/venv/lib/python*/site-packages/numpy/doc \
+           /opt/venv/lib/python*/site-packages/numpy/_core/include \
+           /opt/venv/lib/python*/site-packages/numpy/_core/lib \
+           /opt/venv/lib/python*/site-packages/numpy/random/lib \
+ && find /opt/venv -type d -name __pycache__ -exec rm -rf {} + \
+ && find /opt/venv -type f \( -name '*.pyc' -o -name '*.pyo' -o -name '*.a' \) -delete
 RUN mkdir -p /opt/sa3/models/defs /opt/sa3/scripts /licenses \
  && install -Dm644 /src/optimized/tflite/models/defs/tflite_pipeline.py /opt/sa3/models/defs/tflite_pipeline.py \
  && install -Dm644 /src/optimized/tflite/scripts/rung_dit.py /opt/sa3/scripts/rung_dit.py \
@@ -28,9 +40,9 @@ RUN mkdir -p /opt/sa3/models/defs /opt/sa3/scripts /licenses \
  && install -Dm644 /src/LICENSE /licenses/LICENSE
 
 FROM ${BASE}
-# ffmpeg encodes rendered stereo PCM to MP3; curl runs the engine's health probe.
+# lame encodes rendered stereo PCM to MP3; curl runs the engine's health probe.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg curl \
+ && apt-get install -y --no-install-recommends lame curl \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt/venv /opt/venv
 COPY --from=build /opt/sa3 /opt/sa3

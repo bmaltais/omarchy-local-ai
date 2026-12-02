@@ -4,9 +4,9 @@
 # Mesa ANV/RADV. Vulkan on the render node.
 # The key comes from LLAMA_API_KEY and covers every route but /health, which says only whether
 # the model has loaded. --offline keeps the server from fetching anything of its own accord.
-image = "ghcr.io/omacom/omarchy-local-ai/llamacpp-inkling2@sha256:e96bdc0a5a04901d139dae94a2e79988c6e2f486534015d19a505ef5549d259c"
+image = "ghcr.io/omacom/omarchy-local-ai/llamacpp-inkling2@sha256:30fa9a62980e2125993624e4e93fbb01b354b3c2062a2e52c97cc715c360a38f"
 tier = "third-party"
-review = "reviews/llamacpp-inkling2-e96bdc0a5a04.toml"
+review = "reviews/llamacpp-inkling2-30fa9a62980e.toml"
 port = 8080
 command = ["llama-server", "--host", "0.0.0.0", "--port", "8080", "--offline", "--no-webui", "--gpu-layers", "all"]
 # Healthy once the model has loaded: /health answers 503 until then.

@@ -16,6 +16,10 @@ gpu = "intel-arc-b390"
 measured = "measurements/z-image-turbo-sdcpp-arc-b390.toml"
 
 [[hardware]]
+gpu = "intel-arc-140v"
+measured = "measurements/z-image-turbo-sdcpp-arc-140v.toml"
+
+[[hardware]]
 gpu = "amd-strix-point"
 measured = "measurements/z-image-turbo-sdcpp-strix-point.toml"
 

@@ -72,6 +72,17 @@ recipes = ["inkling-2-mini-llamacpp"]
 images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
 music = ["ace-step-1.5-turbo-acestep"]
 
+# On an Arc 140V (Lunar Lake, Core Ultra 200V, PCI 0x64a0), Inkling 2 Mini's GSQ-RCO IQ3_S build
+# with DFlash2 runs via Vulkan ANV in ~20 GiB at load at 131K context (18.2 tok/s short decode,
+# 14.6 tok/s long decode at 38.6K tokens, 188 tok/s prefill on a 32 GB Zenbook S 14), alongside
+# image and music generation via Vulkan.
+[[class]]
+gpu = "intel-arc-140v"
+ram_class = 32
+recipes = ["inkling-2-mini-llamacpp"]
+images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
+music = ["ace-step-1.5-turbo-acestep"]
+
 # On Strix Point (Ryzen AI 9 HX 370 / Radeon 890M), Inkling 2 Mini's GSQ-RCO IQ3_S build runs
 # via Vulkan RADV in ~18 GiB at load (131K context on 32 GB, 256K on 64 GB), alongside image and
 # music generation via Vulkan. 64 GB adds MiniMax H3 video generation (inheriting text, images
@@ -87,3 +98,15 @@ music = ["ace-step-1.5-turbo-acestep"]
 gpu = "amd-strix-point"
 ram_class = 64
 videos = ["minimax-h3-sdcpp"]
+
+# On an RTX 5090 Laptop (24 GB VRAM, hybrid display on iGPU leaving ~23.5 GiB free), Inkling 2 Mini
+# UD-Q4_K_XL + BF16 vision + DFlash2 runs fully on GPU at 131K context via CUDA (~23.1 GiB peak VRAM,
+# 97 tok/s short decode, 118 tok/s long decode at 38.6K tokens), alongside CUDA image (FLUX.2 Klein 4B,
+# Z-Image Turbo), video (MiniMax H3 Q4_K_M up to 5 s clips) and music (ACE-Step 1.5 Turbo) models.
+[[class]]
+gpu = "nvidia-rtx5090-laptop"
+vram_class = 24
+recipes = ["inkling-2-mini-llamacpp-cuda"]
+images = ["flux2-klein-4b-sdcpp-cuda-x86", "z-image-turbo-sdcpp-cuda-x86"]
+videos = ["minimax-h3-sdcpp-cuda-x86"]
+music = ["ace-step-1.5-turbo-acestep-cuda-x86"]

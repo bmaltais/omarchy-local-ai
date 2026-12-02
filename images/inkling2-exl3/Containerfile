@@ -1,23 +1,32 @@
 # Inkling 2 Small across two DGX Sparks: oracle9i88/inkling2-exl3 (0xSero's Inkling-2 overlay for exllamav3, with
 # the two-Spark server) on exllamav3 v1.6.6, as runtimes/inkling2-exl3-pair.toml runs it, published as
 # ghcr.io/omacom/omarchy-local-ai/inkling2-exl3. Both at pinned commits, with the engine's own patch and overlay and
-# one change of ours. Built on NVIDIA's PyTorch container, which the extension is built against. The server checks no
-# key, so on the rank that serves the API, Caddy answers on the engine's port, refuses any request without the key in
-# I2_API_KEY and streams the rest to the server over a Unix socket in the container's own /tmp: a paired model shares
-# the host's network, where a port on loopback would let any local account past the key.
+# one change of ours. Built with CUDA 13.3's nvcc and PyTorch cu132, then unpacked onto Ubuntu 24.04 without the
+# CUDA devel toolkit, TensorRT, cuDNN or NVIDIA's PyTorch base container bloat.
+#
+#   podman build --format docker -t inkling2-exl3 images/inkling2-exl3   (on an aarch64 machine)
 
-# nvcr.io/nvidia/pytorch:26.07-py3 for arm64
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch@sha256:7531d90bcbe0e43e1f7363029c7e145ce90eebeb494a7b4695fdba0329d7c3c3
+# ubuntu:24.04 for arm64 (Python 3.12, matching CUDA_DEVEL)
+ARG UBUNTU=docker.io/library/ubuntu@sha256:cd04f18ea6639206fcecf4c148bde909cd08098e1d0569117c2af59242059558
+# nvidia/cuda:13.3.1-devel-ubuntu24.04 for arm64
+ARG CUDA_DEVEL=docker.io/nvidia/cuda@sha256:afc92f9727f96346f2912934f11e5a43aa0581aca4a826bd5c8fd4ab6b152bcc
 
-FROM ${BASE_IMAGE} AS caddy
+FROM ${UBUNTU} AS caddy
 # Caddy's release, checked by the SHA-512 its checksums file gives.
 ARG CADDY_VERSION=2.11.9
 ARG CADDY_SHA512=9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0
-RUN curl -fsSLo /caddy.tar.gz "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_arm64.tar.gz" \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /caddy.tar.gz "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_arm64.tar.gz" \
  && echo "${CADDY_SHA512}  /caddy.tar.gz" | sha512sum -c - \
  && mkdir /caddy && tar -xzf /caddy.tar.gz -C /caddy caddy LICENSE
 
-FROM ${BASE_IMAGE}
+FROM ${CUDA_DEVEL} AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-dev python3-venv ninja-build \
+ && rm -rf /var/lib/apt/lists/*
 # The engine's commit, which tags the published image (d9e41c98-<n>).
 ARG COMMIT=d9e41c98186c9ed74ca7659e3246136185bad6b5
 ARG EXLLAMAV3=v1.6.6
@@ -32,24 +41,45 @@ RUN git init --quiet /opt/inkling2/engine \
 RUN sed -i 's|^uvicorn.run(app, host=args.host, port=args.port, log_level="warning")$|uvicorn.run(app, uds=os.environ["I2_UDS"], log_level="warning")|' \
       /opt/inkling2/engine/server/i2_server.py \
  && grep -qx 'uvicorn.run(app, uds=os.environ\["I2_UDS"\], log_level="warning")' /opt/inkling2/engine/server/i2_server.py
-# The server's wheels, by the hashes the engine's lock file pins, and the few it leaves out, by ours. The import is
-# what the server imports, so a missing one fails here rather than at the end of a ten-minute start.
-COPY requirements-extra.txt /opt/inkling2/requirements-extra.txt
-RUN pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/engine/spark/requirements-spark.lock \
- && pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/requirements-extra.txt \
- && python3 -c "import transformers, fastapi, uvicorn, starlette, marisa_trie, jinja2, PIL, safetensors, tokenizers"
-# The CUDA extension for the GB10 (compute capability 12.1), four files at a time: more runs the 16 GB build runner out
-# of memory.
+# Python venv with hash-pinned PyTorch CUDA 13.2 + build tools, then build the CUDA extension for GB10 (sm_121).
+# Default MAX_JOBS=4 keeps the 16 GB CI build runner within memory.
+ARG MAX_JOBS=4
+COPY requirements-torch.lock /opt/inkling2/requirements-torch.lock
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes \
+      --extra-index-url https://download.pytorch.org/whl/cu132 -r /opt/inkling2/requirements-torch.lock
 RUN cd /opt/inkling2/exllamav3 \
- && TORCH_CUDA_ARCH_LIST=12.1 MAX_JOBS=4 python setup.py build_ext --inplace \
- && rm -rf build
+ && TORCH_CUDA_ARCH_LIST=12.1 MAX_JOBS=${MAX_JOBS} /opt/venv/bin/python setup.py build_ext --inplace \
+ && rm -rf build /opt/inkling2/engine/.git /opt/inkling2/exllamav3/.git
+# Hash-pinned runtime deps, the engine's pinned server wheels, and the extra packages they need.
+COPY requirements-deps.lock requirements-extra.txt /opt/inkling2/
+RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/requirements-deps.lock \
+ && /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/engine/spark/requirements-spark.lock \
+ && /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/requirements-extra.txt \
+ && /opt/venv/bin/pip uninstall -y pytest pytest-xdist execnet iniconfig pluggy pip wheel \
+ && rm -rf /opt/venv/lib/python*/site-packages/torch/include \
+           /opt/venv/lib/python*/site-packages/torch/share \
+           /opt/venv/lib/python*/site-packages/torch/test \
+           /opt/venv/lib/python*/site-packages/nvidia/*/include \
+ && find /opt/venv -type d -name __pycache__ -exec rm -rf {} + \
+ && find /opt/venv -name '*.a' -delete
+
+FROM ${UBUNTU}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gcc libstdc++6 libgomp1 libibverbs1 ibverbs-providers rdma-core python3 python3-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/venv /opt/venv
+COPY --from=build /opt/inkling2 /opt/inkling2
 COPY --from=caddy /caddy/caddy /usr/bin/caddy
 COPY --from=caddy /caddy/LICENSE /usr/share/licenses/caddy/LICENSE
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY serve /usr/bin/serve
-ENV PYTHONPATH=/opt/inkling2/exllamav3
-LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai"
-LABEL org.opencontainers.image.description="Inkling 2 Small's EXL3 server for two DGX Sparks, for omarchy-local-ai"
-LABEL org.opencontainers.image.licenses="MIT"
+ENV PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PYTHONPATH=/opt/inkling2/exllamav3
+RUN python3 -c "import os, sysconfig, torch, torchvision, triton.runtime.build as tb, exllamav3, transformers, fastapi, uvicorn, starlette, marisa_trie, jinja2, PIL, safetensors, tokenizers; from transformers.models.inkling2.image_processing_inkling2 import Inkling2ImageProcessor; assert tb._find_compiler('c') and os.path.exists(os.path.join(sysconfig.get_path('include'), 'Python.h')); print('torch:', torch.__version__, 'torchvision:', torchvision.__version__, 'archs:', torch.cuda.get_arch_list())"
+LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai" \
+      org.opencontainers.image.description="Inkling 2 Small's EXL3 server for two DGX Sparks, for omarchy-local-ai" \
+      org.opencontainers.image.licenses="MIT"
 ENTRYPOINT []
 CMD ["serve"]

@@ -116,7 +116,7 @@ GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
 MIN_AMD_UNIFIED_CU = 8
 # Intel integrated graphics on the xe kernel driver (Lunar Lake and newer) is a GPU here. Those
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
-INTEL_FAMILIES = {"0xb080": "intel-arc-b390"}
+INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
 VENDORS = ("amd", "intel", "nvidia")
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
@@ -892,6 +892,13 @@ def validate_runtime(rid, runtime, root=None):
       vendor = entry.split("-")[0]
       if (vendor == "nvidia") != ("cdi-nvidia" in devices) or (vendor != "nvidia" and "render" not in devices) or (vendor == "intel" and "kfd" in devices):
         errors.append(f"{where}.gpus: {entry} can't be reached through devices {devices}")
+  if "compute_caps" in runtime:
+    caps = runtime["compute_caps"]
+    if (not isinstance(caps, list) or not caps
+        or not all(isinstance(c, str) and _parse_compute_cap(c[:-1] if c.endswith("+") else c) is not None for c in caps)):
+      errors.append(f"{where}.compute_caps: must be a non-empty list of compute capabilities like '8.6' or '12.0+'")
+    elif "cdi-nvidia" not in devices:
+      errors.append(f"{where}.compute_caps: only applies to NVIDIA runtimes using cdi-nvidia")
   port = runtime.get("port")
   if not isinstance(port, int) or not 1 <= port <= 65535:
     errors.append(f"{where}.port: must be 1-65535")
@@ -1418,8 +1425,35 @@ def load_catalog():
 # ---------------------------------------------------------------- compatibility and best
 
 
+def _parse_compute_cap(value):
+  if not isinstance(value, str):
+    return None
+  match = re.fullmatch(r"(\d+)\.(\d+)", value.strip())
+  return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def compute_cap_supported(runtime, gpu):
+  """Whether `gpu`'s CUDA compute capability matches `runtime`'s optional `compute_caps` list."""
+  caps = runtime.get("compute_caps")
+  if not caps:
+    return True
+  have = _parse_compute_cap(gpu.get("compute_cap"))
+  if have is None:
+    return False
+  for entry in caps:
+    if entry.endswith("+"):
+      floor = _parse_compute_cap(entry[:-1])
+      if floor is not None and have >= floor:
+        return True
+    elif have == _parse_compute_cap(entry):
+      return True
+  return False
+
+
 def runtime_supports(runtime, gpu):
-  """Whether the runtime's image works on this GPU: its vendor, or its class, is in `gpus`."""
+  """Whether the runtime's image works on this GPU: its vendor, its class, or
+  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`, and its compute capability
+  matches `compute_caps` when the runtime restricts CUDA targets."""
   if bool(runtime.get("pair")) != (gpu.get("nodes", 1) == 2):
     return False
   if runtime_is_cpu(runtime):
@@ -1427,7 +1461,12 @@ def runtime_supports(runtime, gpu):
   if gpu["vendor"] == "cpu":
     return False
   gpus = runtime.get("gpus", [])
-  return gpu["vendor"] in gpus or gpu_class(gpu["family"]) in gpus
+  matched = (
+    (gpu["vendor"] == "nvidia" and not gpu.get("unified") and "nvidia-discrete" in gpus)
+    or gpu["vendor"] in gpus
+    or gpu_class(gpu["family"]) in gpus
+  )
+  return matched and compute_cap_supported(runtime, gpu)
 
 
 def variant_key(variant):
@@ -1605,8 +1644,9 @@ def recipe_listing(catalog, profile, running=(), machines=True, experimental=Fal
       specific_gpu,
       bool(measured),
       (variant.get("ctx") or 0) if variant else 0,
-      variant["peak_ram_gib"] if variant else 0,
+      variant_memory_gib(variant) or 0,
     )
+    discrete_vram = bool(variant and own is not None and own.get("vendor") == "nvidia" and not own.get("unified") and variant["peak_gpu_gib"] > 0)
     rows.append({
       "id": rid,
       "kind": kind,
@@ -1627,10 +1667,12 @@ def recipe_listing(catalog, profile, running=(), machines=True, experimental=Fal
       # The recommendation of its kind: the agents' model, or the image model beside it.
       "best": rid in best_ids,
       "active": rid in running,
-      # What the card shows: the measured footprint, context and speed at a
-      # long prompt on this chip.
+      # What the card shows: the measured footprint (VRAM on discrete GPUs, RAM on unified/CPU),
+      # host RAM needed, context and speed at a long prompt on this chip.
       "source": variant_source(variant) if variant else None,
-      "memory_gib": variant["peak_ram_gib"] if variant else None,
+      "memory_gib": variant_memory_gib(variant),
+      "ram_gib": variant["peak_ram_gib"] if variant else None,
+      "memory_kind": ("vram" if discrete_vram else "ram") if variant else None,
       # What its setup downloads, when the recipe says.
       "download_gib": recipe.get("download_gib"),
       "context": variant.get("ctx") if variant else None,
@@ -1809,6 +1851,10 @@ def verify_file(path, record):
   return digest.hexdigest() == expected
 
 
+class _Cancelled(Exception):
+  """Internal signal used to stop a sibling download or image pull when the other fails."""
+
+
 class Progress:
   """Bytes a setup fetches: printed every few seconds and, with a recipe id,
   published to the local models panel through the setup's installing record."""
@@ -1872,37 +1918,44 @@ class Progress:
         self.extract = (extract_done, extract_total)
     self.publish()
 
+  def _snapshot_locked(self, now):
+    downloaded = self.done + self.image[0]
+    done = downloaded + self.extract[0]
+    total = self.total + self.image[1] + self.extract[1]
+    self.samples.append((now, downloaded))
+    while len(self.samples) > 2 and now - self.samples[1][0] > PROGRESS_WINDOW_SECONDS:
+      self.samples.pop(0)
+    first_time, first_done = self.samples[0]
+    rate = (downloaded - first_done) / (now - first_time) if now - first_time > 0.2 else 0
+    return done, total, rate
+
   def snapshot(self):
     with self.lock:
-      downloaded = self.done + self.image[0]
-      done = downloaded + self.extract[0]
-      total = self.total + self.image[1] + self.extract[1]
-      now = time.time()
-      self.samples.append((now, downloaded))
-      while len(self.samples) > 2 and now - self.samples[1][0] > PROGRESS_WINDOW_SECONDS:
-        self.samples.pop(0)
-      first_time, first_done = self.samples[0]
-      rate = (downloaded - first_done) / (now - first_time) if now - first_time > 0.2 else 0
-      return done, total, rate
+      return self._snapshot_locked(time.time())
 
   def publish(self, force=False):
     if not self.rid:
       return
-    now = time.time()
-    if not force and now - self.published < PROGRESS_PUBLISH_SECONDS:
-      return
-    self.published = now
-    done, total, rate = self.snapshot()
+    with self.lock:
+      now = time.time()
+      if not force and now - self.published < PROGRESS_PUBLISH_SECONDS:
+        return
+      self.published = now
+      done, total, rate = self._snapshot_locked(now)
     update_installing(self.rid, phase="downloading", done_bytes=int(done), total_bytes=int(total), rate_bytes_s=int(rate))
 
 
-def download(record, progress):
+def download(record, progress, cancel=None):
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
   part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
   if os.path.exists(part) and os.path.getsize(part) <= record["size"]:
     progress.resumed(os.path.getsize(part))
   for attempt in range(5):
+    if cancel and cancel.is_set():
+      raise _Cancelled()
     offset = os.path.getsize(part) if os.path.exists(part) else 0
     if offset > record["size"]:
       os.unlink(part)
@@ -1924,13 +1977,26 @@ def download(record, progress):
           mode = "ab" if offset else "wb"
         with open(part, mode) as handle:
           while chunk := response.read(2 * 2**20):
+            if cancel and cancel.is_set():
+              raise _Cancelled()
             handle.write(chunk)
             progress.add(len(chunk))
       break
+    except _Cancelled:
+      raise
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+      if cancel and cancel.is_set():
+        raise _Cancelled()
       if attempt == 4:
         raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {error}")
-      time.sleep(3 * (attempt + 1))
+      delay = 3 * (attempt + 1)
+      if cancel:
+        if cancel.wait(delay):
+          raise _Cancelled()
+      else:
+        time.sleep(delay)
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if not verify_file(part, record):
     os.unlink(part)
     raise LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
@@ -2032,7 +2098,7 @@ def prune_filesets(rid, keep):
       pass
 
 
-def materialize(rid, files, roles, seed_dir=None, progress=None):
+def materialize(rid, files, roles, seed_dir=None, progress=None, cancel=None):
   """Fetch a run's files and link them into their own file-set directory.
   Returns the file set id the unit mounts."""
   validate_files(files, roles)
@@ -2055,9 +2121,36 @@ def materialize(rid, files, roles, seed_dir=None, progress=None):
     say(f"Downloading {len(missing)} file(s), {gib(need):.1f} GiB, from Hugging Face")
     progress = progress or Progress()
     progress.grow(need)
+    sibling_failed = threading.Event()
+    class _CombinedCancel:
+      def is_set(self):
+        return sibling_failed.is_set() or (cancel is not None and cancel.is_set())
+      def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+          remaining = deadline - time.monotonic()
+          if remaining <= 0:
+            return False
+          sibling_failed.wait(min(remaining, 0.25))
+        return True
+    worker_cancel = _CombinedCancel() if cancel is not None else sibling_failed
+    first_error = None
+    cancelled_externally = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-      for future in [pool.submit(download, record, progress) for record in missing]:
-        future.result()
+      futures = [pool.submit(download, record, progress, worker_cancel) for record in missing]
+      for future in concurrent.futures.as_completed(futures):
+        try:
+          future.result()
+        except _Cancelled:
+          cancelled_externally = True
+        except BaseException as error:
+          if first_error is None:
+            first_error = error
+          sibling_failed.set()
+    if first_error is not None:
+      raise first_error
+    if cancelled_externally or (cancel and cancel.is_set()):
+      raise _Cancelled()
   staging = target + ".partial"
   shutil.rmtree(staging, ignore_errors=True)
   ensure_dir(staging)
@@ -2505,7 +2598,9 @@ def _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compr
   return min(0.98, 0.5 * layer_frac + 0.5 * write_frac)
 
 
-def ensure_image(image, progress=None, expected_layers=None, rid=None):
+def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=None):
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if subprocess.run(["podman", "image", "exists", image]).returncode == 0:
     if progress:
       progress.pulled(0, 0, extract_done=0, extract_total=0)
@@ -2548,6 +2643,8 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None):
     eof = False
     try:
       while not eof:
+        if cancel and cancel.is_set():
+          break
         ready, _, _ = select.select([master], [], [], 0.25)
         if ready:
           try:
@@ -2604,14 +2701,22 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None):
           if now - shown >= 5:
             shown = now
             if best_blob_got < pty_total * 0.995:
-              say(f"  {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
+              say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
             else:
-              say(f"  unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
+              say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
     finally:
       os.close(master)
+      if cancel and cancel.is_set() and process.poll() is None:
+        process.terminate()
+        try:
+          process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+          process.kill()
       rc = process.wait()
       if rid:
         update_installing(rid, pull_tmp="")
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if rc != 0:
     raise LocalError(f"Can't pull {image}" + ("\n" + "\n".join(lines[-5:]) if lines else ""))
   total = sum(value[1] for value in layers.values())
@@ -2619,7 +2724,7 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None):
     extract_total = int(total * IMAGE_EXTRACT_WEIGHT)
     progress.pulled(total, total, skipped=skipped_bytes, extract_done=extract_total, extract_total=extract_total)
     progress.publish(force=True)
-  say(f"  {gib(total):6.1f} / {gib(total):.1f} GiB  in {time.time() - started:.0f}s")
+  say(f"  image {gib(total):6.1f} / {gib(total):.1f} GiB  in {time.time() - started:.0f}s")
 
 
 def preflight(runtime, gpu):
@@ -2898,6 +3003,94 @@ def reclaim_page_cache(need_gib):
     say(f"Reclaimed {short:.1f} GiB of file cache for the model")
 
 
+def _pick_to_stop(holders, gap):
+  """Pick the smallest single holder that covers gap, else largest holders until gap is met."""
+  eligible = sorted(((rid, size) for rid, size in holders.items() if size > 0), key=lambda item: item[1], reverse=True)
+  if sum(size for _, size in eligible) < gap:
+    return []
+  for rid, size in reversed(eligible):
+    if size >= gap:
+      return [rid]
+  chosen, freed = [], 0.0
+  for rid, size in eligible:
+    chosen.append(rid)
+    freed += size
+    if freed >= gap:
+      break
+  return chosen
+
+
+def make_room(variant, gpu, profile, keep):
+  """Stop running models as needed so `variant` has enough free RAM and GPU memory to start."""
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
+    raise gpu_short_error(variant, gpu)
+  peer_gap = 0.0
+  if gpu.get("nodes") == 2:
+    pair_limits(gpu["peer"])
+    peer_avail = gib(pair_python(gpu["peer"], "node()", timeout=10)["ram_available"])
+    peer_gap = max(0.0, variant["peak_ram_gib"] + RESERVE_GIB - peer_avail)
+  available, gpu_free = free_memory(gpu)
+  ram_gap = max(0.0, start_needs_gib(variant) - available)
+  gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
+  if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
+    return False
+  discrete_vram = gpu.get("vendor") == "nvidia" and not gpu.get("unified")
+  gpu_device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+  has_discrete_nv = any(card.get("vendor") == "nvidia" and not card.get("unified") for card in profile.get("gpus", []))
+  held = {}
+  for rid in known_models():
+    if rid == keep:
+      continue
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") not in ("active", "activating", "reloading") or not props.get("ControlGroup"):
+      continue
+    cgroup = props["ControlGroup"]
+    manifest = load_model(rid) or {}
+    try:
+      model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+    except LocalError:
+      model_gpu = {}
+    need_ram_measure = ram_gap > 0 or peer_gap > 0 or (not discrete_vram and gpu_gap > 0)
+    if need_ram_measure:
+      raw_ram = held_bytes(cgroup)
+      if has_discrete_nv:
+        raw_ram = max(0, raw_ram - held_vram_bytes(cgroup))
+      r = gib(raw_ram)
+    else:
+      r = 0.0
+    if discrete_vram:
+      g = gib(held_vram_bytes(cgroup, device=gpu_device))
+    elif (gpu.get("vendor") != "cpu"
+          and model_gpu.get("vendor") == gpu.get("vendor")
+          and model_gpu.get("render_node") == gpu.get("render_node")
+          and manifest.get("variant", {}).get("peak_gpu_gib", 0) > 0):
+      g = r
+    else:
+      g = 0.0
+    pair_setup = (pair_manifest(rid) if os.path.exists(pair_setup_path(rid)) else manifest).get("pair") or {}
+    p = r if (peer_gap > 0 and pair_setup.get("peer") == gpu.get("peer")) else 0.0
+    held[rid] = (r, g, p)
+  single = [(rid, r + g) for rid, (r, g, p) in held.items()
+            if r >= ram_gap and g >= gpu_gap and p >= peer_gap and (r > 0 or g > 0 or p > 0)]
+  if single:
+    to_stop = [min(single, key=lambda item: item[1])[0]]
+  else:
+    to_stop = []
+    for idx, gap in ((2, peer_gap), (1, gpu_gap), (0, ram_gap)):
+      remaining_gap = gap - sum(held[rid][idx] for rid in to_stop)
+      if remaining_gap > 0:
+        more = _pick_to_stop({rid: sizes[idx] for rid, sizes in held.items() if rid not in to_stop}, remaining_gap)
+        if not more:
+          return False
+        to_stop += more
+  for rid in to_stop:
+    say(f"Stopping {rid} to make room")
+    stop_unit(rid)
+  if to_stop:
+    evict_idle_weights(keep=[keep])
+  return bool(to_stop)
+
+
 def check_headroom(variant, gpu):
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     raise gpu_short_error(variant, gpu)
@@ -3055,14 +3248,49 @@ def peer_free_gib(manifest):
     return None
 
 
+def variant_memory_gib(variant):
+  """The memory footprint a variant needs: on unified GPUs peak_ram_gib already holds GPU memory
+  (so peak_ram_gib >= peak_gpu_gib); on discrete GPUs VRAM lives apart from host RAM, so the
+  larger of peak_gpu_gib and peak_ram_gib reflects the model's real footprint."""
+  if not variant:
+    return None
+  return max(variant.get("peak_ram_gib", 0), variant.get("peak_gpu_gib", 0))
+
+
+def manifest_discrete_gpu(manifest):
+  gpu_family = (manifest or {}).get("gpu")
+  for gpu in ((manifest or {}).get("profile") or {}).get("gpus") or []:
+    if gpu.get("family") == gpu_family:
+      return not gpu.get("unified", True)
+  return False
+
+
 def memory_used_gib(manifest):
   """The memory a running model holds. An image model's server maps its weights at
   start and reads them in with the first image, so what its start took says
-  nothing: its measured peak does."""
+  nothing: its measured peak does. On a discrete GPU, weights live in VRAM rather
+  than host RAM, so GPU memory leads when larger."""
   observed = manifest.get("observed") or {}
   if manifest_kind(manifest) != "text":
-    return (manifest.get("variant") or {}).get("peak_ram_gib", observed.get("ram_used_gib"))
-  return observed.get("ram_used_gib")
+    variant = manifest.get("variant")
+    if variant:
+      return variant_memory_gib(variant)
+    return observed.get("ram_used_gib")
+  ram = observed.get("ram_used_gib")
+  if manifest_discrete_gpu(manifest):
+    gpu = observed.get("gpu_used_gib")
+    if gpu is not None:
+      return gpu if ram is None else max(ram, gpu)
+  return ram
+
+
+def gpu_used_gib(manifest):
+  """The VRAM a running model holds on a discrete GPU. A media model's server maps
+  weights at start and loads them on demand, so its measured GPU peak stands in."""
+  observed = manifest.get("observed") or {}
+  if manifest_kind(manifest) != "text":
+    return (manifest.get("variant") or {}).get("peak_gpu_gib", observed.get("gpu_used_gib"))
+  return observed.get("gpu_used_gib")
 
 
 def ram_used_gib(manifest, before, after, peer_before, peer_after):
@@ -4092,15 +4320,45 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
   # A first setup's download shows on its own row, an update's on the model's (update_progress).
   progress = Progress(rid=rid)
   image_plan = None
-  if any(not os.path.isfile(blob_path(record)) for record in files):
+  has_missing = any(not os.path.isfile(blob_path(record)) for record in files)
+  if has_missing:
     image_plan = expected_image_layers(runtime["image"])
     if image_plan:
       progress.expect_image(sum(image_plan.values()))
-  fileset = materialize(rid, files, roles, args.seed, progress)
-  if fresh:
-    # Until the manifest exists, removal knows the image from the record.
-    update_installing(rid, image=runtime["image"])
-  ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid)
+  if has_missing and image_plan:
+    if fresh:
+      # Until the manifest exists, removal knows the image from the record.
+      update_installing(rid, image=runtime["image"])
+    stop_image = threading.Event()
+    stop_weights = threading.Event()
+    def _pull_image():
+      try:
+        ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid, cancel=stop_image)
+      except BaseException:
+        stop_weights.set()
+        raise
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as image_pool:
+      image_future = image_pool.submit(_pull_image)
+      try:
+        fileset = materialize(rid, files, roles, args.seed, progress, cancel=stop_weights)
+      except _Cancelled:
+        # The image pull failed and cancelled the weights download; surface the pull's error.
+        image_future.result()
+        raise
+      except BaseException:
+        stop_image.set()
+        try:
+          image_future.result()
+        except BaseException:
+          pass
+        raise
+      image_future.result()
+  else:
+    fileset = materialize(rid, files, roles, args.seed, progress)
+    if fresh:
+      # Until the manifest exists, removal knows the image from the record.
+      update_installing(rid, image=runtime["image"])
+    ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid)
   key = ensure_key()
   if runtime.get("pair"):
     if not profile.get("pair"):
@@ -4299,6 +4557,15 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
       room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+    elif gpu.get("vendor") == "nvidia":
+      _, gpu_free = free_memory(gpu)
+      managed_used = sum(
+        gib(held_vram_bytes(cg))
+        for mid, (other_card, _, _) in holding.items()
+        if other_card == card and (cg := unit_props(mid, "ControlGroup").get("ControlGroup"))
+      )
+      overhead = max(0.0, gpu["memory_gib"] - gpu_free - managed_used)
+      room = max(0.0, room - overhead)
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
@@ -4316,7 +4583,12 @@ def model_record(rid, manifest, profile):
   vendor = recipe.get("vendor", "")
   observed = manifest.get("observed") or {}
   if observed:
-    observed = {**observed, "ram_used_gib": memory_used_gib(manifest)}
+    gpu_used = gpu_used_gib(manifest)
+    observed = {
+      **observed,
+      "ram_used_gib": memory_used_gib(manifest),
+      **({"gpu_used_gib": gpu_used} if gpu_used is not None else {}),
+    }
   fits, fit_reason = (True, "") if unit in ("active", "activating", "deactivating", "removing") else start_fit(manifest, profile)
   error = _read(error_path(rid))
   # A memory refusal isn't a failure to show: play is greyed out with its
@@ -4325,6 +4597,11 @@ def model_record(rid, manifest, profile):
     error = ""
   if not error and unit == "failed":
     error = "Stopped unexpectedly"
+  try:
+    model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+  except LocalError:
+    model_gpu = {}
+  memory_kind = "vram" if (model_gpu.get("vendor") == "nvidia" and not model_gpu.get("unified") and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -4336,6 +4613,7 @@ def model_record(rid, manifest, profile):
     "recipe": rid,
     # text, image, video or music: rows without it are text models.
     "kind": recipe_kind(recipe),
+    "memory_kind": memory_kind,
     # An image model that edits by instruction.
     "edit": bool(recipe.get("edit")),
     **({"vocals": bool(recipe.get("vocals", True))} if recipe_kind(recipe) == "music" else {}),
@@ -4544,12 +4822,26 @@ def status_record(catalog, profile):
       if recipe_kind(cat) == "music" and "vocals" in cat:
         row["vocals"] = bool(cat["vocals"])
       models[rid] = row
+  vram_fields = {}
+  try:
+    primary_gpu = choose_gpu(profile)
+    if primary_gpu.get("vendor") == "nvidia" and not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
+      _, vram_free = free_memory(primary_gpu)
+      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index")
+      vram_fields = {
+        "vram_total_gib": round(primary_gpu["memory_gib"], 1),
+        "vram_free_gib": round(vram_free, 1),
+        **({"vram_device": str(vram_device)} if vram_device is not None else {}),
+      }
+  except LocalError:
+    pass
   record = {
     "models": models,
     # Why sharing on the tailnet isn't working, for the panel to show.
     "share_error": _read(share_error_path()),
     "last": last_model_id(),
     "ram_total_gib": round(gib(meminfo().get("MemTotal", 0)), 1),
+    **vram_fields,
     "best": None,
     # A Spark on the cable: none, available (not set up yet: address, host) or linked (host).
     "link": {"state": "linked", "host": profile["pair"]["host"]} if profile.get("pair") else link_state(),
@@ -4604,15 +4896,16 @@ def write_status(catalog, profile, transitions=None, pending=None, publish=True)
     return record
 
 
-def _nvidia_compute_vram_bytes(pids):
+def _nvidia_compute_vram_bytes(pids, device=None):
   if not pids:
     return 0
   wanted = set(pids)
+  argv = ["nvidia-smi"]
+  if device is not None:
+    argv += ["-i", str(device)]
+  argv += ["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"]
   try:
-    result = subprocess.run(
-      ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
-      capture_output=True, text=True, timeout=10,
-    )
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
   except (OSError, subprocess.SubprocessError):
     return 0
   if result.returncode != 0:
@@ -4661,17 +4954,38 @@ def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
   return held + sum(clients.values()) + _nvidia_compute_vram_bytes(pids)
 
 
+def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
+  """Discrete NVIDIA VRAM held by the processes of one cgroup."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  pids = []
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" in files:
+      pids += [pid for pid in _read(os.path.join(folder, "cgroup.procs")).split() if pid.isdigit()]
+  return _nvidia_compute_vram_bytes(pids, device=device)
+
+
 def cmd_memory(argv):
   """What each running model holds now, in GiB, for the panel's memory bar: observed.ram_used_gib
-  is what it took to load, and an idle model may since have let much of that go."""
+  is what it took to load, and an idle model may since have let much of that go. On a discrete
+  NVIDIA GPU, reports VRAM held so the figure matches the card's VRAM pool."""
   parser = argparse.ArgumentParser(prog="omarchy models memory")
   parser.add_argument("--json", action="store_true")
   args = parser.parse_args(argv)
+  profile = machine_profile()
   held = {}
   for rid in known_models():
     props = unit_props(rid, "ActiveState", "ControlGroup")
     if props.get("ActiveState") in ("active", "activating", "reloading") and props.get("ControlGroup"):
-      held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
+      manifest = load_model(rid) or {}
+      try:
+        gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+      except LocalError:
+        gpu = {}
+      if gpu.get("vendor") == "nvidia" and not gpu.get("unified"):
+        device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+        held[rid] = round(gib(held_vram_bytes(props["ControlGroup"], device=device)), 1)
+      else:
+        held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
   if args.json:
     print(json.dumps(held))
   else:
@@ -4919,6 +5233,7 @@ def cmd_hold(argv):
 def cmd_start(argv):
   parser = argparse.ArgumentParser(prog="omarchy models start")
   parser.add_argument("recipe", nargs="?", help="the model to start (default: the last one started)")
+  parser.add_argument("--make-room", action="store_true", help="stop running models if needed to free memory")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
@@ -4943,6 +5258,8 @@ def _start(args, catalog, profile):
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
   try:
+    if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, profile, keep=rid):
+      write_status(catalog, profile, {rid: "activating"})
     before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
   except LocalError as error:
     record_error(rid, error.short)
@@ -5141,6 +5458,9 @@ def installing_models():
   return [name[:-5] for name in names if name.endswith(".json") and ID_RE.match(name[:-5])]
 
 
+_INSTALLING_LOCK = threading.Lock()
+
+
 def begin_installing(rid, recipe, load_seconds=None):
   """`load_seconds` is how long the catalog measured its start: the panel gives the
   download and the load that follows their shares of one bar from it."""
@@ -5149,18 +5469,20 @@ def begin_installing(rid, recipe, load_seconds=None):
             **({"vocals": bool(recipe.get("vocals", True))} if kind == "music" else {}),
             "phase": "waiting", "done_bytes": 0, "total_bytes": 0, "rate_bytes_s": 0,
             "since_ms": int(time.time() * 1000), "error": "", "expected_load_seconds": load_seconds}
-  write_atomic(installing_path(rid), json.dumps(record) + "\n")
-  publish_installing(rid, record)
+  with _INSTALLING_LOCK:
+    write_atomic(installing_path(rid), json.dumps(record) + "\n")
+    publish_installing(rid, record)
   return record
 
 
 def update_installing(rid, **fields):
-  record = load_installing(rid)
-  if record is None:
-    return
-  record.update(fields)
-  write_atomic(installing_path(rid), json.dumps(record) + "\n")
-  publish_installing(rid, record)
+  with _INSTALLING_LOCK:
+    record = load_installing(rid)
+    if record is None:
+      return
+    record.update(fields)
+    write_atomic(installing_path(rid), json.dumps(record) + "\n")
+    publish_installing(rid, record)
 
 
 def owns_installing(rid):
@@ -5179,8 +5501,9 @@ def fail_installing(rid, reason):
 
 
 def clear_installing(rid):
-  if os.path.exists(installing_path(rid)):
-    os.unlink(installing_path(rid))
+  with _INSTALLING_LOCK:
+    if os.path.exists(installing_path(rid)):
+      os.unlink(installing_path(rid))
 
 
 def install_row(rid, record):
