@@ -2737,6 +2737,7 @@ with patch.object(a, "unit_props", return_value={}), patch.object(a, "free_memor
   text_row = a.model_record("current", manifest, profile)
 check("an image model's status row says so, without a context, and fits by its memory", (picture_row["kind"], picture_row["ctx"], picture_row["fits"], picture_row["endpoint"]) == ("image", None, True, a.endpoint("picture")), repr(picture_row))
 check("a text model's status row says text", text_row["kind"] == "text" and text_row["ctx"] == variant["ctx"])
+check("a status row says the free RAM its start needs, the variant's peak", text_row["start_needs_gib"] == manifest["variant"]["peak_ram_gib"], repr(text_row))
 # An edit model says so in its status row; only an image model may be one.
 editor_manifest = dict(picture_manifest, recipe=dict(picture, edit=True))
 with patch.object(a, "unit_props", return_value={}), patch.object(a, "free_memory", return_value=(64, 48)):

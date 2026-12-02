@@ -4608,6 +4608,9 @@ def model_record(rid, manifest, profile):
     # Whether play can start it now; the panel greys play out when it can't.
     "fits": fits,
     "fit_reason": fit_reason,
+    # The free RAM a start needs (start's own check): with each running model's memory, the panel
+    # can say what start --make-room would stop.
+    "start_needs_gib": start_needs_gib(manifest["variant"]),
     # Whether the other machines on the tailnet can use it.
     "shared": rid in shared_recipes(),
     "recipe": rid,
