@@ -4387,9 +4387,25 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
     say(f"Note: runtime {recipe['runtime']} takes no {', '.join(skipped)} default; clients choose their own")
   # Downloaded is installed: when other models hold the memory it needs,
   # the setup is kept, stopped, and starts later from the panel's play. An update of a model
-  # that is stopped is the same: it only starts the model to stop it again, so it must not
-  # need the memory free.
-  if not unit_active(rid) and (load_model(rid) is None or updating(rid)):
+  # that is stopped is kept so whatever the memory: loading it would only be to stop it again,
+  # minutes of load and the memory it takes, while other work may need both. Its first start
+  # runs the checks, and a broken update shows there.
+  if not unit_active(rid) and load_model(rid) is not None and updating(rid):
+    write_unit_files(rid, render_container(rid, recipe, runtime, variant, roles, gpu, fileset))
+    write_pair_setup(manifest)
+    clear_error(rid)
+    manifest["unchecked"] = True
+    path = save_model(manifest, started=False)
+    clear_installing(rid)
+    prune_filesets(rid, fileset)
+    refresh_list_cache(catalog, profile)
+    write_status(catalog, profile)
+    say("")
+    say(f"Updated {rid}; it stays stopped, and its next start loads the new setup")
+    if not args.as_remote:
+      say(f"Manifest: {path}")
+    return 0
+  if not unit_active(rid) and load_model(rid) is None:
     try:
       check_headroom(variant, gpu)
     except LocalError as error:

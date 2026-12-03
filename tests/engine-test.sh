@@ -1340,6 +1340,11 @@ with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine
     check("memory-busy update of a stopped model succeeds without activation", a.cmd_use([rid]) == 0 and a.load_model(rid)["unchecked"])
   a.save_model(before)
   raises("a stopped model that isn't being updated is still refused for memory", lambda: a.cmd_use([rid]))
+  # With the memory free too: an update of a stopped model downloads and saves, and never loads it only to stop it again.
+  with patch.object(a, "updating", return_value=True), patch.object(a, "check_headroom", return_value=(100.0, 90.0)) as headroom, patch.object(a, "activate") as activated:
+    check("an update of a stopped model is saved without loading it, even with memory free",
+          a.cmd_use([rid]) == 0 and not activated.called and not headroom.called and a.load_model(rid)["unchecked"])
+  a.save_model(before)
   a.save_model(dict(before, unchecked=True))
 for response, succeeds in (([(200, b"")], False),
                            ([(401, b""), (200, b'{"data":[{"id":"other"}]}')], False),
