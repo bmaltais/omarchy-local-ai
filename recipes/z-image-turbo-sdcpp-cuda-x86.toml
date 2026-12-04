@@ -12,6 +12,10 @@ vendor = "alibaba"
 gpu = "nvidia-rtx5090-laptop"
 measured = "measurements/z-image-turbo-sdcpp-cuda-x86-rtx5090-laptop.toml"
 
+[[hardware]]
+gpu = "nvidia-rtx5060-ti"
+measured = "measurements/z-image-turbo-sdcpp-cuda-x86-rtx5060-ti.toml"
+
 # Hugging Face redirects Comfy-Org/z_image_turbo here.
 [[artifacts]]
 repo = "Comfy-Org/Z-Image-Turbo"
@@ -32,6 +36,14 @@ text_encoder = "Qwen3-4B-Instruct-2507-Q8_0.gguf"
 [[variant]]
 peak_ram_gib = 4
 peak_gpu_gib = 15
+
+# For a 16 GB card that also drives the desktop, which leaves it less than 15: --offload-to-cpu
+# keeps the weights in RAM and loads each onto the card when it's needed. Measured on an RTX 5060
+# Ti: 7.0 GiB of VRAM and 13.7 GiB of RAM at their peaks, 8.0 s an image.
+[[variant]]
+peak_ram_gib = 14
+peak_gpu_gib = 8
+args = ["--offload-to-cpu"]
 
 [server]
 args = ["--cfg-scale", "1.0", "--steps", "8"]

@@ -21,8 +21,8 @@ music = ["ace-step-1.5-turbo-acestep"]
 
 # 27B also fits at 128 and 192 GB, but on agent work it is much weaker and slower, so those get
 # Flash Next first with Inkling 2 Mini as the fast secondary option (192 GB inherits from 128 GB).
-# At 64 GB Inkling 2 Mini leads: on Gufo 0.37 it loads in 31.4 GiB with a 256K window and decodes
-# ~5x faster than Qwen3.8 27B on long prompts.
+# At 64 GB Inkling 2 Mini leads: on Gufo 0.39 with DFlash2 and two sessions it loads in 33.6 GiB
+# with a 256K window and decodes ~4x faster than Qwen3.8 27B on long prompts.
 [[class]]
 gpu = "amd-strix-halo"
 ram_class = 128
@@ -99,6 +99,28 @@ gpu = "amd-strix-point"
 ram_class = 64
 videos = ["minimax-h3-sdcpp"]
 
+# On an RX 9060 XT (16 GB VRAM, 16 GB RAM), every model sits in the card's own VRAM through the
+# same Vulkan images as the APUs: Inkling 2 Mini's IQ3_S build at 64K context with a q8_0 KV cache
+# (14.7 GiB peak, 69 tok/s short decode, 60 tok/s at 38.6K tokens), FLUX.2 Klein 4B (7.2 s an
+# image), Z-Image Turbo (21 s) and ACE-Step 1.5 Turbo (a 180 s song in 30 s). MiniMax H3 video
+# needs more VRAM than 16 GB.
+[[class]]
+gpu = "amd-gfx1200"
+vram_class = 16
+recipes = ["inkling-2-mini-llamacpp"]
+images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
+music = ["ace-step-1.5-turbo-acestep"]
+
+# On an Arc B580 (12 GB VRAM), image and music models sit in the card's own VRAM through the same
+# Vulkan images: FLUX.2 Klein 4B (8.4 GiB, 9.2 s an image), Z-Image Turbo (9.9 GiB, 27.5 s) and
+# ACE-Step 1.5 Turbo (6.7 GiB, a 180 s song in 35 s). No text model fits 12 GB yet: Inkling 2 Mini's
+# smallest build needs 15 GiB at 64K context.
+[[class]]
+gpu = "intel-arc-b580"
+vram_class = 12
+images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
+music = ["ace-step-1.5-turbo-acestep"]
+
 # On an RTX 5090 Laptop (24 GB VRAM, hybrid display on iGPU leaving ~23.5 GiB free), Inkling 2 Mini
 # UD-Q4_K_XL + BF16 vision + DFlash2 runs fully on GPU at 131K context via CUDA (~23.1 GiB peak VRAM,
 # 97 tok/s short decode, 118 tok/s long decode at 38.6K tokens), alongside CUDA image (FLUX.2 Klein 4B,
@@ -109,4 +131,16 @@ vram_class = 24
 recipes = ["inkling-2-mini-llamacpp-cuda"]
 images = ["flux2-klein-4b-sdcpp-cuda-x86", "z-image-turbo-sdcpp-cuda-x86"]
 videos = ["minimax-h3-sdcpp-cuda-x86"]
+music = ["ace-step-1.5-turbo-acestep-cuda-x86"]
+
+# On an RTX 5060 Ti (16 GB VRAM, also driving the desktop), FLUX.2 Klein 4B (10.7 GiB, 4.4 s an image)
+# and ACE-Step 1.5 Turbo (6.6 GiB, a 180 s song in 26 s) via CUDA. Z-Image Turbo peaks at 13.4 GiB, more
+# than such a card has free beside a desktop, so it runs with its weights offloaded to RAM (7.0 GiB, 8.0 s
+# an image). Inkling 2 Mini's CUDA build needs 23 GiB: with 16 layers'
+# experts in RAM (--n-cpu-moe 16 --no-op-offload, 64K) it fits but decodes at 19 tok/s and reads a 38.6K
+# prompt at 106 tok/s (6 min to the first token), too slow to recommend.
+[[class]]
+gpu = "nvidia-rtx5060-ti"
+vram_class = 16
+images = ["flux2-klein-4b-sdcpp-cuda-x86", "z-image-turbo-sdcpp-cuda-x86"]
 music = ["ace-step-1.5-turbo-acestep-cuda-x86"]

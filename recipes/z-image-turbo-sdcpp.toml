@@ -23,6 +23,14 @@ measured = "measurements/z-image-turbo-sdcpp-arc-140v.toml"
 gpu = "amd-strix-point"
 measured = "measurements/z-image-turbo-sdcpp-strix-point.toml"
 
+[[hardware]]
+gpu = "amd-gfx1200"
+measured = "measurements/z-image-turbo-sdcpp-rx9060xt.toml"
+
+[[hardware]]
+gpu = "intel-arc-b580"
+measured = "measurements/z-image-turbo-sdcpp-arc-b580.toml"
+
 [[artifacts]]
 repo = "leejet/Z-Image-Turbo-GGUF"
 revision = "c61c0e422dc8b541b7548cf33a4ef8302b0f8085"
@@ -49,6 +57,12 @@ vae = "split_files/vae/ae.safetensors"
 [[variant]]
 peak_ram_gib = 15
 peak_gpu_gib = 15
+
+# On a discrete card the weights sit in its VRAM, not RAM: 10.8 GiB of VRAM at its peak on an RX 9060 XT
+# (21 s an image) and 9.9 GiB on an Arc B580 (27.5 s), so it fits a 12 GB card.
+[[variant]]
+peak_ram_gib = 4
+peak_gpu_gib = 11.5
 
 # The VAE decodes in 512-pixel tiles: on an Arc B390 a whole 1024x1024 image takes 16 s, as its
 # buffer can't be pinned, and tiles 6 s, with no seam to see.

@@ -10,10 +10,12 @@ server answers only with the key. See docs/engine.md.
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import errno
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import ipaddress
 import itertools
 import json
@@ -111,12 +113,28 @@ BEST_FIELDS = {"text": "recipes", "image": "images", "video": "videos", "music":
 # acestep.cpp's / sa3-server's list of the models it found.
 APIS = ("openai", "sdcpp", "acestep", "sa3")
 GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
+# Linux UAPI constants from <drm/amdgpu_drm.h> for DRM_IOCTL_AMDGPU_INFO / AMDGPU_INFO_DEV_INFO.
+# DRM_IOCTL_AMDGPU_INFO = _IOW('d', 0x45, struct drm_amdgpu_info [32 bytes]) per asm-generic/ioctl.h
+# (_IOC_WRITE == 1, x86_64/arm64).
+# The kernel sets AMDGPU_IDS_FLAGS_FUSION in drm_amdgpu_info_device.ids_flags (offset 136) iff
+# adev->flags & AMD_IS_APU, distinguishing unified APUs from discrete cards regardless of BIOS UMA size.
+DRM_IOCTL_AMDGPU_INFO = 0x40206445
+AMDGPU_INFO_DEV_INFO = 0x16
+AMDGPU_IDS_FLAGS_OFFSET = 136
+AMDGPU_IDS_FLAGS_FUSION = 0x1
+# Known AMD APU GFX IP targets (exclusively integrated/unified architectures), used as a
+# sysfs-only fallback when the DRM render node ioctl isn't available.
+AMD_APU_GFX = frozenset({
+  "gfx902", "gfx909", "gfx90c",
+  "gfx1033", "gfx1035", "gfx1036",
+  "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+})
 # Unified AMD iGPUs below this Compute Unit count (e.g. 2-CU Radeon 610M / gfx1036) are
 # display-only GPUs that time out under compute workloads and are excluded like Intel's i915.
 MIN_AMD_UNIFIED_CU = 8
 # Intel integrated graphics on the xe kernel driver (Lunar Lake and newer) is a GPU here. Those
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
-INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v"}
+INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20b": "intel-arc-b580"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
 VENDORS = ("amd", "intel", "nvidia")
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
@@ -310,8 +328,41 @@ def gfx_name(version):
   return f"gfx{version // 10000}{(version // 100) % 100:x}{version % 100:x}"
 
 
-def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm"):
+def _amd_drm_is_apu(render_node):
+  """Ask the amdgpu kernel driver via DRM_IOCTL_AMDGPU_INFO whether this render node is an APU.
+  Returns True/False on success, or None if the node can't be opened or queried."""
+  try:
+    fd = os.open(render_node, os.O_RDONLY | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    buf = ctypes.create_string_buffer(AMDGPU_IDS_FLAGS_OFFSET + 8)
+    req = struct.pack("=QII16x", ctypes.addressof(buf), len(buf), AMDGPU_INFO_DEV_INFO)
+    fcntl.ioctl(fd, DRM_IOCTL_AMDGPU_INFO, req)
+    ids_flags = struct.unpack_from("=Q", buf.raw, AMDGPU_IDS_FLAGS_OFFSET)[0]
+    return bool(ids_flags & AMDGPU_IDS_FLAGS_FUSION)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+
+
+def _amd_is_unified(device, render_node, props, gfx, vram):
+  if render_node and _read(os.path.join(device, "vendor")) == "0x1002":
+    fusion = _amd_drm_is_apu(render_node)
+    if fusion is not None:
+      return fusion
+  if int(props.get("cpu_cores_count", "0") or 0) > 0:
+    return True
+  if gfx in AMD_APU_GFX:
+    return True
+  return vram < 4 * 2**30
+
+
+def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm", dev_dri=None):
   gpus = []
+  if dev_dri is None and drm_root == "/sys/class/drm":
+    dev_dri = "/dev/dri"
   try:
     nodes = sorted(os.listdir(kfd_root))
   except OSError:
@@ -326,14 +377,15 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
     device = os.path.join(drm_root, render, "device")
     vram = int(_read(os.path.join(device, "mem_info_vram_total"), "0") or 0)
     gtt = int(_read(os.path.join(device, "mem_info_gtt_total"), "0") or 0)
-    unified = vram < 4 * 2**30
+    gfx = gfx_name(version)
+    render_node = os.path.join(dev_dri, render) if dev_dri else None
+    unified = _amd_is_unified(device, render_node, props, gfx, vram)
     simd_count = int(props.get("simd_count", "0") or 0)
     simd_per_cu = int(props.get("simd_per_cu", "0") or 0)
     cus = simd_count // simd_per_cu if simd_count and simd_per_cu else 0
     if unified and 0 < cus < MIN_AMD_UNIFIED_CU:
       continue
-    gfx = gfx_name(version)
-    gpus.append({
+    card = {
       "vendor": "amd",
       "family": GFX_FAMILIES.get(gfx, f"amd-{gfx}"),
       "gfx": gfx,
@@ -341,10 +393,59 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
       "vram_gib": round(gib(vram), 2),
       "gtt_gib": round(gib(gtt), 2),
       "unified": unified,
-      "memory_gib": round(gib(vram + gtt), 2),
+      "memory_gib": round(gib(vram + gtt if unified else vram), 2),
       "sysfs": device,
-    })
+    }
+    if not unified:
+      # A discrete card holds a model in its own VRAM, like a discrete NVIDIA card: what spills
+      # into GTT runs from system RAM over PCIe, too slow to count, so VRAM is all it addresses.
+      card.update({
+        "memory_gib": card["vram_gib"],
+        "max_memory_gib": card["vram_gib"],
+        "vram_class": vram_class(card["vram_gib"]),
+        "pdev": os.path.basename(os.path.realpath(device)),
+      })
+    gpus.append(card)
   return gpus
+
+
+# xe's DRM_IOCTL_XE_DEVICE_QUERY (_IOWR('d', 0x40), a 40-byte struct drm_xe_device_query) asking for
+# DRM_XE_DEVICE_QUERY_MEM_REGIONS: each region is 88 bytes, VRAM being memory class 1. It needs no
+# privilege, and is the only place xe gives a card's VRAM size: sysfs has none, and BAR 2 is the
+# resizable BAR's size, not the memory's.
+XE_DEVICE_QUERY = (3 << 30) | (40 << 16) | (ord("d") << 8) | 0x40
+XE_QUERY_MEM_REGIONS = 1
+XE_MEM_REGION_VRAM = 1
+
+
+def xe_vram(render_node):
+  """(total, used) bytes of an xe card's VRAM, from the driver's memory-region query, or None."""
+  try:
+    fd = os.open(render_node, os.O_RDWR | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    head = bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, 0, 0, 0, 0))
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, head)
+    size = struct.unpack_from("<QII", head)[2]
+    if size < 8:
+      return None
+    buffer = ctypes.create_string_buffer(size)
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, size, ctypes.addressof(buffer), 0, 0)))
+    data = buffer.raw
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+  total = used = 0
+  for index in range(struct.unpack_from("<I", data)[0]):
+    if 8 + (index + 1) * 88 > len(data):
+      break
+    mem_class, _, _, region_total, region_used = struct.unpack_from("<HHIQQ", data, 8 + index * 88)
+    if mem_class == XE_MEM_REGION_VRAM:
+      total += region_total
+      used += region_used
+  return (total, used) if total else None
 
 
 def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
@@ -362,10 +463,32 @@ def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
     pci_id = _read(os.path.join(device, "device"))
     # Integrated graphics is always the device at 00:02.0; an Arc card has memory of its own.
     # The older i915 driver's GPUs are left out: too slow for the models to be worth it.
-    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id or os.path.basename(os.path.realpath(device)) != "0000:00:02.0"
+    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id
         or os.path.basename(os.path.realpath(os.path.join(device, "driver"))) != "xe"):
       continue
     family = INTEL_FAMILIES.get(pci_id, f"intel-xe-{pci_id.removeprefix('0x')}")
+    address = os.path.basename(os.path.realpath(device))
+    if address != "0000:00:02.0":
+      # An Arc card holds a model in its own VRAM, judged like any discrete card; one whose
+      # memory xe won't report is left out.
+      vram = xe_vram(f"/dev/dri/{render}")
+      if not vram:
+        continue
+      vram_gib = round(gib(vram[0]), 2)
+      gpus.append({
+        "vendor": "intel",
+        "family": family,
+        "render_node": f"/dev/dri/{render}",
+        "vram_gib": vram_gib,
+        "gtt_gib": 0,
+        "unified": False,
+        "memory_gib": vram_gib,
+        "max_memory_gib": vram_gib,
+        "vram_class": vram_class(vram_gib),
+        "pdev": address,
+        "sysfs": "",
+      })
+      continue
     gpus.append({
       "vendor": "intel",
       "family": family,
@@ -452,6 +575,18 @@ def gpu_rank(gpu):
   return (gpu.get("nodes", 1), 0 if gpu.get("unified") else 1, gpu["memory_gib"])
 
 
+def discrete_gpu(gpu):
+  """A card with its own VRAM, a discrete NVIDIA, AMD or Intel GPU: its weights live apart from host RAM."""
+  return gpu.get("vendor") in ("nvidia", "amd", "intel") and not gpu.get("unified", True)
+
+
+def discrete_variant(variant):
+  """A variant sized for a discrete GPU: on unified memory the GPU's share is RAM, so a variant
+  for it holds peak_ram_gib >= peak_gpu_gib, and one that needs less RAM than GPU memory can
+  only be one whose weights sit in a card's own VRAM."""
+  return variant["peak_ram_gib"] < variant["peak_gpu_gib"]
+
+
 def gpu_memory_class(profile, gpu):
   if not gpu.get("unified") and gpu.get("vram_class") is not None:
     return ("vram_class", gpu["vram_class"])
@@ -475,20 +610,28 @@ def gpu_memory_label(profile, gpu):
   return f"{size} GB VRAM" if kind == "vram_class" else f"{size} GB"
 
 
+def _uma_vram_gib(gpu):
+  """BIOS-carved UMA VRAM excluded from Linux MemTotal (unified AMD APUs only)."""
+  if gpu and gpu.get("vendor") == "amd" and gpu.get("unified"):
+    return gpu.get("vram_gib", 0)
+  return 0
+
+
 def gpu_memory_ceiling_gib(gpu, ram_gib):
-  """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to all of
-  RAM but the desktop's reserve, an Intel one's to the three quarters Mesa lets it address (xe sizes
-  its own share at all of RAM, so the kernel's page limit is all that holds it lower), any other GPU
-  has what it has."""
+  """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to its
+  BIOS UMA carve-out plus all of Linux-visible RAM but the desktop's reserve (since BIOS carves
+  UMA VRAM out before Linux computes MemTotal, so vram_gib and GTT are disjoint), an Intel one's
+  to the three quarters Mesa lets it address (xe sizes its own share at all of RAM, so the
+  kernel's page limit is all that holds it lower), any other GPU has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
-    return round(max(gpu["memory_gib"], ram_gib - RESERVE_GIB), 2)
-  if gpu["vendor"] == "intel":
+    return round(max(gpu["memory_gib"], _uma_vram_gib(gpu) + max(0, ram_gib - RESERVE_GIB)), 2)
+  if gpu["vendor"] == "intel" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
   return gpu["memory_gib"]
 
 
 def gpu_pages_limit(ram_bytes):
-  return (ram_bytes - RESERVE_GIB * 2**30) // os.sysconf("SC_PAGE_SIZE")
+  return max(0, ram_bytes - RESERVE_GIB * 2**30) // os.sysconf("SC_PAGE_SIZE")
 
 
 def pending_pages_limit():
@@ -498,9 +641,11 @@ def pending_pages_limit():
 
 def gpu_memory_pending(variant, gpu):
   """Whether a raised cap waits for the next boot, and covers the variant once it applies."""
+  if not gpu.get("unified"):
+    return False
   pending = pending_pages_limit()
   current = int(_read(TTM_PAGES_LIMIT, "0") or 0)
-  return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + gpu.get("vram_gib", 0) >= variant["peak_gpu_gib"]
+  return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu) >= variant["peak_gpu_gib"]
 
 
 def gpu_short_error(variant, gpu):
@@ -522,15 +667,16 @@ def raise_gpu_memory(variant, gpu, detach=False):
   if variant["peak_gpu_gib"] <= gpu["memory_gib"] or variant["peak_gpu_gib"] > gpu.get("max_memory_gib", gpu["memory_gib"]):
     return
   pages = gpu_pages_limit(meminfo().get("MemTotal", 0))
+  limit_gib = gib(pages * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu)
   if int(_read(TTM_PAGES_LIMIT, "0") or 0) >= pages:
     hint = ": amdgpu.gttsize on the kernel command line may be holding it lower" if gpu["vendor"] == "amd" else ""
-    raise LocalError(f"The kernel already lets the GPU map {gib(pages * os.sysconf('SC_PAGE_SIZE')):.1f} GiB, but it addresses {gpu['memory_gib']:.1f}{hint}")
+    raise LocalError(f"The kernel already lets the GPU map {limit_gib:.1f} GiB, but it addresses {gpu['memory_gib']:.1f}{hint}")
   if pending_pages_limit() >= pages:
     return
   if not shutil.which("limine-mkinitcpio"):
     raise LocalError(f"The model needs {variant['peak_gpu_gib']:g} GiB of GPU-addressable memory and the kernel lets this GPU map {gpu['memory_gib']:.1f}. "
                      f"Add ttm.pages_limit={pages} to the kernel command line and reboot.")
-  say(f"Raising the GPU memory limit to {gib(pages * os.sysconf('SC_PAGE_SIZE')):.0f} GiB from the next boot, which rebuilds the boot image")
+  say(f"Raising the GPU memory limit to {limit_gib:.0f} GiB from the next boot, which rebuilds the boot image")
   argv = ["pkexec" if detach else "sudo", "/usr/bin/bash", "-c", GPU_MEMORY_SCRIPT, "omarchy-local-ai", GPU_MEMORY_DROP_IN, str(pages)]
   status = subprocess.run(argv).returncode
   if detach and status == 126:
@@ -562,7 +708,8 @@ def machine_profile():
     gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": ""})
   else:
     gpus.extend(nvidia_gpus())
-  profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram), "gpus": gpus}
+  uma_vram = sum(_uma_vram_gib(gpu) for gpu in gpus)
+  profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram + uma_vram), "gpus": gpus}
   pair = cached_pair(profile)
   if pair:
     local = next(gpu for gpu in gpus if gpu["family"] in PAIR_FAMILIES)
@@ -1501,16 +1648,32 @@ def fits(variant, profile, gpu, rid):
   ceiling = gpu.get("max_memory_gib", gpu["memory_gib"])
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > ceiling:
     return False, f"needs {variant['peak_gpu_gib']:g} GiB GPU-addressable memory, this GPU has {ceiling:.1f}"
-  if variant["peak_ram_gib"] + RESERVE_GIB > profile["ram_gib"]:
-    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.1f}"
+  if discrete_variant(variant) and not discrete_gpu(gpu):
+    return False, f"sized for a discrete GPU's own {variant['peak_gpu_gib']:g} GiB of VRAM"
+  uma = _uma_vram_gib(gpu)
+  total_ram = profile["ram_gib"] + uma
+  if variant["peak_ram_gib"] + RESERVE_GIB > total_ram:
+    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {total_ram:.1f}"
+  if uma > 0:
+    host_ram = max(0, variant["peak_ram_gib"] - max(0, variant["peak_gpu_gib"]))
+    if host_ram + RESERVE_GIB > profile["ram_gib"]:
+      return False, f"needs {host_ram:g} GiB host RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.1f}"
   return True, ""
+
+
+def ordered_variants(recipe, gpu):
+  discrete = discrete_gpu(gpu)
+  return sorted(recipe.get("variant", []),
+                key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
 def pick_variant(recipe, profile, gpu, ctx, rid):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
-  # An image model's variants have no context and go by memory alone.
-  variants = sorted(recipe.get("variant", []), key=lambda v: (v.get("ctx") or 0, v["peak_ram_gib"]), reverse=True)
+  # An image model's variants have no context and go by memory alone. On a discrete GPU a variant
+  # sized for its VRAM comes first at the same context: one sized for unified memory counts the
+  # GPU's share as RAM, which a card's weights don't take.
+  variants = ordered_variants(recipe, gpu)
   if ctx:
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
@@ -1533,9 +1696,37 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
   return pick_variant(recipe, profile, gpu, ctx, rid)
 
 
+def local_held_vram_gib(gpu):
+  """The VRAM of a discrete card that running or stopping local models hold: what letting them finish stopping would free."""
+  held = 0
+  for rid in known_models():
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") in ("active", "activating", "reloading", "deactivating") and props.get("ControlGroup"):
+      held += gpu_held_vram_bytes(props["ControlGroup"], gpu)
+  return gib(held)
+
+
+def roomy_variant(recipe, variant, profile, gpu, rid):
+  """The variant to set up on a discrete card that something besides local models shares, such
+  as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
+  and never what the desktop leaves of it: a 15 GiB variant on a 16 GB card whose desktop holds
+  2. Stopping every local model wouldn't make that room, so the next variant at the same context
+  that fits what the card can give is the one to set up, and the first stays where none does."""
+  if not discrete_gpu(gpu) or variant["peak_gpu_gib"] <= 0:
+    return variant
+  room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
+  if variant["peak_gpu_gib"] <= room:
+    return variant
+  for other in ordered_variants(recipe, gpu):
+    if (other is not variant and other.get("ctx") == variant.get("ctx") and 0 < other["peak_gpu_gib"] <= room
+        and fits(other, profile, gpu, rid)[0]):
+      return other
+  return variant
+
+
 def match_class(best, profile, gpu, field="recipes"):
   """The class this machine takes its `field` list from: its own GPU class at its memory class
-  (ram_class for unified GPUs, vram_class for discrete NVIDIA GPUs), or, where that lists none,
+  (ram_class for unified GPUs, vram_class for discrete GPUs), or, where that lists none,
   the nearest smaller memory class of the same GPU that does. A bigger machine recommends what
   a smaller one does until best.toml says otherwise, so a recommendation needs measuring only
   on the smallest machine that makes it."""
@@ -1646,7 +1837,7 @@ def recipe_listing(catalog, profile, running=(), machines=True, experimental=Fal
       (variant.get("ctx") or 0) if variant else 0,
       variant_memory_gib(variant) or 0,
     )
-    discrete_vram = bool(variant and own is not None and own.get("vendor") == "nvidia" and not own.get("unified") and variant["peak_gpu_gib"] > 0)
+    discrete_vram = bool(variant and own is not None and discrete_gpu(own) and variant["peak_gpu_gib"] > 0)
     rows.append({
       "id": rid,
       "kind": kind,
@@ -1761,36 +1952,126 @@ def hf_token():
   return token
 
 
-def http_json(url, timeout=60):
+WEIGHT_LOCK_SCHEMA = 1
+WEIGHT_LOCK_RELPATH = os.path.join("recipes", "weights.lock.json")
+WEIGHT_MIRROR_CN = "https://ai.omarchy.cn"
+WEIGHT_EXCLUDED_LICENSES = ("minimax",)
+
+
+def _origin(url):
+  parsed = urllib.parse.urlparse(url)
+  scheme = (parsed.scheme or "").lower()
+  port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+  return (scheme, (parsed.hostname or "").lower(), port)
+
+
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+  """Drop Authorization header whenever a redirect changes origin so HF_TOKEN never leaks."""
+
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+    if new_req is not None and _origin(req.full_url) != _origin(new_req.full_url):
+      new_req.remove_header("Authorization")
+    return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler())
+
+
+def _is_hf_url(url):
+  return _origin(url) == ("https", "huggingface.co", 443)
+
+
+def _hf_headers(url, extra=None):
   headers = {"User-Agent": "omarchy-agent-local"}
+  if extra:
+    headers.update(extra)
   token = hf_token()
-  if token and url.startswith("https://huggingface.co/"):
+  if token and _is_hf_url(url):
     headers["Authorization"] = f"Bearer {token}"
-  request = urllib.request.Request(url, headers=headers)
+  return headers
+
+
+def weight_mirror_excluded(license_name):
+  low = (license_name or "").lower()
+  return any(tok in low for tok in WEIGHT_EXCLUDED_LICENSES)
+
+
+def weight_urls(record):
+  hf_url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
+  if machine_region() == "cn" and record.get("sha256") and not weight_mirror_excluded(record.get("license")):
+    return [f"{WEIGHT_MIRROR_CN}/models/sha256/{record['sha256']}", hf_url]
+  return [hf_url]
+
+
+def load_weight_lock(root=None):
+  if root is None:
+    root = os.environ.get("OMARCHY_LOCAL_AI_CATALOG", os.path.dirname(os.path.realpath(__file__)))
+  path = os.path.join(root, WEIGHT_LOCK_RELPATH)
+  if not os.path.isfile(path):
+    return {}
   try:
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with open(path, encoding="utf-8") as handle:
+      data = json.load(handle)
+  except (OSError, ValueError) as error:
+    raise LocalError(f"Weight lock at {path} can't be read: {error}")
+  if not isinstance(data, dict) or data.get("schema") != WEIGHT_LOCK_SCHEMA or not isinstance(data.get("repos"), dict):
+    raise LocalError(f"Weight lock at {path} has unsupported schema")
+  return data["repos"]
+
+
+def http_json(url, timeout=60):
+  request = urllib.request.Request(url, headers=_hf_headers(url))
+  try:
+    with _SAFE_OPENER.open(request, timeout=timeout) as response:
       return json.load(response)
-  except (urllib.error.URLError, TimeoutError, ValueError) as error:
+  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
     raise LocalError(f"Can't read {url}: {error}")
 
 
 def hf_tree(repo, revision, cache):
   key = f"{repo}@{revision}"
   if key not in cache:
-    cache[key] = http_json(f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1")
+    url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1"
+    items = []
+    while url:
+      try:
+        with _SAFE_OPENER.open(urllib.request.Request(url, headers=_hf_headers(url)), timeout=60) as response:
+          page = json.load(response)
+          link = response.headers.get("Link", "")
+      except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
+        raise LocalError(f"Can't read {url}: {error}")
+      if not isinstance(page, list):
+        raise LocalError(f"Unexpected tree response from {url}")
+      items.extend(page)
+      nxt = re.search(r'<([^>]+)>;\s*rel="next"', link)
+      url = urllib.parse.urljoin(url, nxt.group(1)) if nxt else ""
+    cache[key] = items
   return cache[key]
 
 
-def build_artifacts(recipe, tree_cache=None):
-  """Expand a recipe's artifacts against Hugging Face's file list at each pinned revision."""
+def build_artifacts(recipe, tree_cache=None, lock=None, allow_hf=True):
+  """Expand a recipe's artifacts from the signed weight lockfile, falling back to HF tree API."""
   tree_cache = {} if tree_cache is None else tree_cache
+  if lock is None:
+    lock = load_weight_lock()
   files = []
   destinations = {}
   roles = {}
   for artifact in recipe["artifacts"]:
-    tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+    repo_key = f"{artifact['repo']}@{artifact['revision']}"
+    locked = lock.get(repo_key) if repo_key not in tree_cache else None
+    if locked is not None:
+      tree = [{"type": "file", **entry} for entry in locked]
+    elif allow_hf:
+      tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+    else:
+      raise LocalError(f"{artifact['repo']}@{artifact['revision'][:12]} is missing from weights.lock.json; run `omarchy-local-ai lock .`")
     for pattern in artifact["files"]:
       matched = [entry for entry in tree if fnmatch.fnmatchcase(entry["path"], pattern)]
+      if not matched and locked is not None and allow_hf:
+        tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+        matched = [entry for entry in tree if fnmatch.fnmatchcase(entry["path"], pattern)]
       if not matched:
         raise LocalError(f"{artifact['repo']}@{artifact['revision'][:12]} has no file matching {pattern}")
       for entry in matched:
@@ -1811,10 +2092,11 @@ def build_artifacts(recipe, tree_cache=None):
           "size": int(lfs.get("size", entry.get("size", 0))),
           "license": artifact["license"],
         }
-        if lfs.get("oid"):
-          record["sha256"] = lfs["oid"]
-        else:
-          record["git_oid"] = entry["oid"]
+        sha = entry.get("sha256") or lfs.get("oid")
+        if sha:
+          record["sha256"] = sha
+        if entry.get("git_oid") or (not lfs.get("oid") and entry.get("oid")):
+          record["git_oid"] = entry.get("git_oid") or entry["oid"]
         destinations[dest] = record
         files.append(record)
     for role in ROLES:
@@ -1828,9 +2110,9 @@ def build_artifacts(recipe, tree_cache=None):
 
 
 def blob_path(record):
-  if "sha256" in record:
-    return os.path.join(data_dir(), "blobs", "sha256", record["sha256"])
-  return os.path.join(data_dir(), "blobs", "git", record["git_oid"])
+  if "git_oid" in record:
+    return os.path.join(data_dir(), "blobs", "git", record["git_oid"])
+  return os.path.join(data_dir(), "blobs", "sha256", record["sha256"])
 
 
 def _hasher(record):
@@ -1900,8 +2182,8 @@ class Progress:
     """Bytes already on disk from an interrupted download: done, but not part
     of the speed, so every sample moves up with them."""
     with self.lock:
-      self.done += amount
-      self.samples = [(at, done + amount) for at, done in self.samples]
+      self.done = max(0, self.done + amount)
+      self.samples = [(at, max(0, done + amount)) for at, done in self.samples]
     self.publish()
 
   def pulled(self, got, total, skipped=0, extract_done=None, extract_total=None):
@@ -1945,65 +2227,149 @@ class Progress:
     update_installing(self.rid, phase="downloading", done_bytes=int(done), total_bytes=int(total), rate_bytes_s=int(rate))
 
 
+def _valid_content_range(header_val, offset, total_size):
+  if not header_val or total_size <= 0:
+    return False
+  match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", header_val.strip())
+  if not match:
+    return False
+  start, end, size = int(match.group(1)), int(match.group(2)), int(match.group(3))
+  return start == offset and end == total_size - 1 and size == total_size
+
+
+def _promote_part(part, record):
+  target = blob_path(record)
+  ensure_dir(os.path.dirname(target))
+  os.chmod(part, 0o644)
+  os.replace(part, target)
+
+
 def download(record, progress, cancel=None):
   if cancel and cancel.is_set():
     raise _Cancelled()
-  url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
+  urls = weight_urls(record)
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
   part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
-  if os.path.exists(part) and os.path.getsize(part) <= record["size"]:
-    progress.resumed(os.path.getsize(part))
-  for attempt in range(5):
-    if cancel and cancel.is_set():
-      raise _Cancelled()
-    offset = os.path.getsize(part) if os.path.exists(part) else 0
-    if offset > record["size"]:
+  counted = 0
+
+  def reset_part():
+    nonlocal counted
+    if os.path.exists(part):
       os.unlink(part)
-      offset = 0
-    if offset == record["size"]:
-      break
-    headers = {"User-Agent": "omarchy-agent-local"}
-    if offset:
-      headers["Range"] = f"bytes={offset}-"
-    token = hf_token()
-    if token:
-      headers["Authorization"] = f"Bearer {token}"
-    try:
-      with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as response:
-        if offset and response.status != 206:
-          offset = 0
-          mode = "wb"
-        else:
-          mode = "ab" if offset else "wb"
-        with open(part, mode) as handle:
-          while chunk := response.read(2 * 2**20):
-            if cancel and cancel.is_set():
-              raise _Cancelled()
-            handle.write(chunk)
-            progress.add(len(chunk))
-      break
-    except _Cancelled:
-      raise
-    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+    if counted:
+      progress.resumed(-counted)
+      counted = 0
+
+  if os.path.exists(part):
+    part_size = os.path.getsize(part)
+    if part_size > record["size"]:
+      os.unlink(part)
+    elif part_size == record["size"]:
+      if verify_file(part, record):
+        progress.resumed(part_size)
+        _promote_part(part, record)
+        return
+      os.unlink(part)
+    elif part_size > 0:
+      progress.resumed(part_size)
+      counted = part_size
+
+  last_error = None
+  for url_idx, url in enumerate(urls):
+    is_last = url_idx + 1 == len(urls)
+    max_attempts = 5 if is_last else 3
+    source_ok = False
+    for attempt in range(max_attempts):
       if cancel and cancel.is_set():
         raise _Cancelled()
-      if attempt == 4:
-        raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {error}")
-      delay = 3 * (attempt + 1)
+      offset = os.path.getsize(part) if os.path.exists(part) else 0
+      if offset > record["size"]:
+        reset_part()
+        offset = 0
+      if offset == record["size"] and record["size"] > 0:
+        source_ok = True
+        break
+      headers = _hf_headers(url, {"Range": f"bytes={offset}-"} if offset else None)
+      try:
+        with _SAFE_OPENER.open(urllib.request.Request(url, headers=headers), timeout=120) as response:
+          if offset:
+            if response.status == 206:
+              if not _valid_content_range(response.headers.get("Content-Range"), offset, record["size"]):
+                reset_part()
+                raise OSError(f"Invalid Content-Range {response.headers.get('Content-Range')!r} for offset {offset}")
+              mode = "ab"
+            elif response.status == 200:
+              if counted:
+                progress.resumed(-counted)
+                counted = 0
+              mode = "wb"
+            else:
+              reset_part()
+              raise OSError(f"Unexpected HTTP {response.status} for Range resume")
+          else:
+            if response.status != 200:
+              raise OSError(f"Unexpected HTTP {response.status} for full download")
+            mode = "wb"
+          with open(part, mode) as handle:
+            while chunk := response.read(2 * 2**20):
+              if cancel and cancel.is_set():
+                raise _Cancelled()
+              handle.write(chunk)
+              progress.add(len(chunk))
+              counted += len(chunk)
+        got = os.path.getsize(part) if os.path.exists(part) else 0
+        if got < record["size"]:
+          raise OSError(f"Short read ({got} of {record['size']} bytes)")
+        if got > record["size"]:
+          reset_part()
+          raise OSError(f"Oversized read ({got} of {record['size']} bytes)")
+        source_ok = True
+        break
+      except _Cancelled:
+        raise
+      except urllib.error.HTTPError as error:
+        if cancel and cancel.is_set():
+          raise _Cancelled()
+        last_error = error
+        code = error.code
+        error.close()
+        if code == 416 and os.path.exists(part):
+          reset_part()
+          continue
+        if not is_last and code in (403, 404, 410):
+          break
+        if attempt + 1 == max_attempts:
+          break
+      except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as error:
+        if cancel and cancel.is_set():
+          raise _Cancelled()
+        last_error = error
+        if attempt + 1 == max_attempts:
+          break
+      delay = (2 if not is_last else 3) * (attempt + 1)
       if cancel:
         if cancel.wait(delay):
           raise _Cancelled()
       else:
         time.sleep(delay)
-  if cancel and cancel.is_set():
-    raise _Cancelled()
-  if not verify_file(part, record):
-    os.unlink(part)
-    raise LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
-  target = blob_path(record)
-  ensure_dir(os.path.dirname(target))
-  os.chmod(part, 0o644)
-  os.replace(part, target)
+
+    if cancel and cancel.is_set():
+      raise _Cancelled()
+    if source_ok and os.path.exists(part):
+      if verify_file(part, record):
+        _promote_part(part, record)
+        return
+      reset_part()
+      last_error = LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
+    if not is_last:
+      reset_part()
+      host = urllib.parse.urlparse(url).hostname or url
+      next_host = urllib.parse.urlparse(urls[url_idx + 1]).hostname or urls[url_idx + 1]
+      say(f"  mirror {host} failed for {record['path']}, retrying via {next_host}")
+
+  if isinstance(last_error, LocalError):
+    raise last_error
+  raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {last_error}")
 
 
 def adopt_seed(record, seed_dir):
@@ -2044,10 +2410,16 @@ def validate_files(files, roles):
     _safe_relpath(record.get("dest"), f"{where}.dest", errors)
     if not isinstance(record.get("size"), int) or record["size"] < 0:
       errors.append(f"{where}.size: must be a non-negative integer")
+    has_hash = False
     if "sha256" in record:
+      has_hash = True
       if not SHA256_RE.match(str(record["sha256"])):
         errors.append(f"{where}.sha256: must be 64 hex characters")
-    elif not SHA_RE.match(str(record.get("git_oid", ""))):
+    if "git_oid" in record:
+      has_hash = True
+      if not SHA_RE.match(str(record["git_oid"])):
+        errors.append(f"{where}.git_oid: must be 40 hex characters")
+    if not has_hash:
       errors.append(f"{where}: needs sha256 or a 40-hex git_oid")
     dests.add(record.get("dest"))
   if len(dests) != len(files):
@@ -2066,7 +2438,7 @@ def validate_files(files, roles):
 def fileset_id(files):
   digest = hashlib.sha256()
   for record in sorted(files, key=lambda r: r["dest"]):
-    digest.update(f"{record['dest']}\0{record.get('sha256') or record.get('git_oid')}\n".encode())
+    digest.update(f"{record['dest']}\0{record.get('git_oid') or record.get('sha256')}\n".encode())
   return digest.hexdigest()[:16]
 
 
@@ -2287,6 +2659,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "[Container]",
     f"ContainerName={unit_base(rid)}",
     f"Image={runtime['image']}",
+    "Pull=never",
     f"Label=org.omarchy.agent-local.recipe={rid}",
   ]
   if pair:
@@ -2453,9 +2826,12 @@ def stop_unit(rid):
   once: a server mid-load doesn't heed SIGTERM, and a half-loaded model has nothing to save. The
   marker tells the stop hook and the start this was asked for, not a crash or a failed start, and
   systemd's own failed state, from the killed server's exit, is cleared for the same reason."""
+  stop_path = stop_requested_path(rid)
+  write_atomic(stop_path, "")
+  now = time.time()
+  os.utime(stop_path, (now, now))
   if unit_props(rid, "ActiveState").get("ActiveState") != "activating":
     return systemctl("stop", unit_name(rid))
-  write_atomic(stop_requested_path(rid), "")
   systemctl("stop", "--no-block", unit_name(rid))
   subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", "0", unit_base(rid)], capture_output=True)
   result = systemctl("stop", unit_name(rid))
@@ -2598,6 +2974,134 @@ def _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compr
   return min(0.98, 0.5 * layer_frac + 0.5 * write_frac)
 
 
+IMAGE_MIRROR_NAMESPACE = "omacom/omarchy-local-ai"
+IMAGE_MIRROR_PREFIX = f"ghcr.io/{IMAGE_MIRROR_NAMESPACE}/"
+GLOBAL_IMAGE_MIRRORS = ("registry.omarchy.org",)
+CN_IMAGE_MIRRORS = ("ai.omarchy.cn", "registry.omarchy.org")
+ALLOWED_MANIFEST_TYPES = frozenset((
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.v2+json",
+))
+
+
+def machine_region():
+  path = os.environ.get("OMARCHY_REGION_FILE") or "/etc/omarchy/region"
+  return _read(path).strip() or "global"
+
+
+def image_mirrors(image):
+  if not image.startswith(IMAGE_MIRROR_PREFIX):
+    return ()
+  return CN_IMAGE_MIRRORS if machine_region() == "cn" else GLOBAL_IMAGE_MIRRORS
+
+
+def render_registries_override(mirrors):
+  lines = [
+    "[[registry]]",
+    f'prefix = "ghcr.io/{IMAGE_MIRROR_NAMESPACE}"',
+    f'location = "ghcr.io/{IMAGE_MIRROR_NAMESPACE}"',
+  ]
+  for host in mirrors:
+    lines += [
+      "[[registry.mirror]]",
+      f'location = "{host}/{IMAGE_MIRROR_NAMESPACE}"',
+      'pull-from-mirror = "digest-only"',
+    ]
+  return "\n".join(lines) + "\n"
+
+def _pull_image_attempt(image, env, pull_tmp, layers, expected_layers, overlay_dir, existing_overlay, progress, started, cancel):
+  master, slave = pty.openpty()
+  rows = max(200, len(layers) + 20)
+  fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 400, 0, 0))
+  process = subprocess.Popen(["podman", "pull", image], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=env)
+  os.close(slave)
+  done_blobs = set()
+  skipped_blobs = set()
+  skipped_bytes = 0.0
+  seen_tmp = {}
+  best_blob_got = 0.0
+  best_extract_frac = 0.0
+  shown = started
+  pending = ""
+  lines = []
+  eof = False
+  try:
+    while not eof:
+      if cancel and cancel.is_set():
+        break
+      ready, _, _ = select.select([master], [], [], 0.25)
+      if ready:
+        try:
+          chunk = os.read(master, 65536)
+        except OSError:
+          chunk = b""
+        if not chunk:
+          eof = True
+        else:
+          pending += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", chunk.decode("utf-8", "replace"))
+          *complete, pending = re.split(r"[\r\n]", pending)
+          for line in (line.strip() for line in complete):
+            if not line:
+              continue
+            bar = PULL_BAR_RE.search(line)
+            done = PULL_DONE_RE.search(line)
+            if bar:
+              lid = bar.group(1)
+              got = float(bar.group(2)) * PULL_UNITS.get(bar.group(3), 1)
+              tot = float(expected_layers[lid]) if lid in expected_layers else float(bar.group(4)) * PULL_UNITS.get(bar.group(5), 1)
+              prev_got = layers[lid][0] if lid in layers else 0.0
+              layers[lid] = (max(prev_got, min(got, tot)), tot)
+            elif done:
+              lid, status = done.group(1), done.group(2)
+              done_blobs.add(lid)
+              if status == "skipped":
+                skipped_blobs.add(lid)
+              if lid in layers:
+                total = layers[lid][1]
+                layers[lid] = (total, total)
+            elif "Copying blob" not in line:
+              lines.append(line)
+      now = time.time()
+      pty_total = sum(value[1] for value in layers.values())
+      pty_got = sum(value[0] for value in layers.values())
+      skipped_bytes = sum(layers[lid][1] for lid in skipped_blobs if lid in layers)
+      tmp_bytes = _track_dir_bytes(pull_tmp, seen_tmp)
+      blob_got = min(pty_total, max(pty_got, skipped_bytes + tmp_bytes)) if pty_total > 0 else float(tmp_bytes)
+      best_blob_got = max(best_blob_got, blob_got)
+      extract_total = int(pty_total * IMAGE_EXTRACT_WEIGHT)
+      layers_to_extract = max(0, len(layers) - len(skipped_blobs))
+      compressed_to_extract = max(0.0, pty_total - skipped_bytes)
+      extracted_layers = len(_overlay_layer_ids(overlay_dir) - existing_overlay)
+      unpacked_bytes = max(0, _proc_write_bytes(process.pid) - tmp_bytes)
+      if pty_total > 0:
+        if layers_to_extract > 0 and compressed_to_extract > 0:
+          extract_frac = max(best_extract_frac, _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compressed_to_extract))
+        else:
+          extract_frac = 1.0
+        best_extract_frac = extract_frac
+        extract_got = int(extract_total * extract_frac)
+        if progress:
+          progress.pulled(best_blob_got, pty_total, skipped=skipped_bytes, extract_done=extract_got, extract_total=extract_total)
+        if now - shown >= 5:
+          shown = now
+          if best_blob_got < pty_total * 0.995:
+            say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
+          else:
+            say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
+  finally:
+    os.close(master)
+    if cancel and cancel.is_set() and process.poll() is None:
+      process.terminate()
+      try:
+        process.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        process.kill()
+    rc = process.wait()
+  return rc, skipped_bytes, lines
+
+
 def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=None):
   if cancel and cancel.is_set():
     raise _Cancelled()
@@ -2608,7 +3112,6 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=No
   say(f"Pulling the runtime image {image.split('@')[0]}")
   if expected_layers is None:
     expected_layers = expected_image_layers(image)
-  layers = {lid: (0.0, float(size)) for lid, size in expected_layers.items()}
   # Podman only draws byte progress on a terminal, one redrawn bar per layer,
   # which scrolls into a wall of lines in a narrow window. It draws to a
   # pseudo-terminal here instead, and its bars become the one progress line
@@ -2617,106 +3120,48 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=No
   # private TMPDIR lets us read exact blob bytes as they land (Podman rounds
   # GiB bars to 0.1 GiB), and tracking overlay commits + disk writes keeps the
   # bar moving while layers unpack after the network download finishes.
-  env = {key: value for key, value in os.environ.items() if key not in ("NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID")}
+  base_env = {key: value for key, value in os.environ.items() if key not in ("NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID")}
   overlay_dir = _podman_overlay_dir()
-  existing_overlay = _overlay_layer_ids(overlay_dir)
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
-  with tempfile.TemporaryDirectory(prefix="podman-pull-", dir=staging) as pull_tmp:
-    env["TMPDIR"] = pull_tmp
-    if rid:
-      update_installing(rid, pull_tmp=os.path.basename(pull_tmp))
-    master, slave = pty.openpty()
-    rows = max(200, len(layers) + 20)
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 400, 0, 0))
-    process = subprocess.Popen(["podman", "pull", image], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    done_blobs = set()
-    skipped_blobs = set()
-    skipped_bytes = 0.0
-    seen_tmp = {}
-    best_blob_got = 0.0
-    best_extract_frac = 0.0
-    started = time.time()
-    shown = started
-    pending = ""
-    lines = []
-    eof = False
-    try:
-      while not eof:
-        if cancel and cancel.is_set():
-          break
-        ready, _, _ = select.select([master], [], [], 0.25)
-        if ready:
-          try:
-            chunk = os.read(master, 65536)
-          except OSError:
-            chunk = b""
-          if not chunk:
-            eof = True
-          else:
-            pending += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", chunk.decode("utf-8", "replace"))
-            *complete, pending = re.split(r"[\r\n]", pending)
-            for line in (line.strip() for line in complete):
-              if not line:
-                continue
-              bar = PULL_BAR_RE.search(line)
-              done = PULL_DONE_RE.search(line)
-              if bar:
-                lid = bar.group(1)
-                got = float(bar.group(2)) * PULL_UNITS.get(bar.group(3), 1)
-                tot = float(expected_layers[lid]) if lid in expected_layers else float(bar.group(4)) * PULL_UNITS.get(bar.group(5), 1)
-                prev_got = layers[lid][0] if lid in layers else 0.0
-                layers[lid] = (max(prev_got, min(got, tot)), tot)
-              elif done:
-                lid, status = done.group(1), done.group(2)
-                done_blobs.add(lid)
-                if status == "skipped":
-                  skipped_blobs.add(lid)
-                if lid in layers:
-                  total = layers[lid][1]
-                  layers[lid] = (total, total)
-              elif "Copying blob" not in line:
-                lines.append(line)
-        now = time.time()
-        pty_total = sum(value[1] for value in layers.values())
-        pty_got = sum(value[0] for value in layers.values())
-        skipped_bytes = sum(layers[lid][1] for lid in skipped_blobs if lid in layers)
-        tmp_bytes = _track_dir_bytes(pull_tmp, seen_tmp)
-        blob_got = min(pty_total, max(pty_got, skipped_bytes + tmp_bytes)) if pty_total > 0 else float(tmp_bytes)
-        best_blob_got = max(best_blob_got, blob_got)
-        extract_total = int(pty_total * IMAGE_EXTRACT_WEIGHT)
-        layers_to_extract = max(0, len(layers) - len(skipped_blobs))
-        compressed_to_extract = max(0.0, pty_total - skipped_bytes)
-        extracted_layers = len(_overlay_layer_ids(overlay_dir) - existing_overlay)
-        unpacked_bytes = max(0, _proc_write_bytes(process.pid) - tmp_bytes)
-        if pty_total > 0:
-          if layers_to_extract > 0 and compressed_to_extract > 0:
-            extract_frac = max(best_extract_frac, _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compressed_to_extract))
-          else:
-            extract_frac = 1.0
-          best_extract_frac = extract_frac
-          extract_got = int(extract_total * extract_frac)
-          if progress:
-            progress.pulled(best_blob_got, pty_total, skipped=skipped_bytes, extract_done=extract_got, extract_total=extract_total)
-          if now - shown >= 5:
-            shown = now
-            if best_blob_got < pty_total * 0.995:
-              say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
-            else:
-              say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
-    finally:
-      os.close(master)
-      if cancel and cancel.is_set() and process.poll() is None:
-        process.terminate()
-        try:
-          process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-          process.kill()
-      rc = process.wait()
+  mirrors = image_mirrors(image)
+  # Podman falls back to the next mirror only when the manifest is missing. If a
+  # mirror serves the manifest and then fails on a blob, Podman exits 125 without
+  # trying the next mirror, so step down the chain explicitly.
+  attempts = [mirrors[i:] for i in range(len(mirrors) + 1)]
+  started = time.time()
+  rc = 1
+  skipped_bytes = 0.0
+  lines = []
+  for idx, attempt_mirrors in enumerate(attempts):
+    existing_overlay = _overlay_layer_ids(overlay_dir)
+    layers = {lid: (0.0, float(size)) for lid, size in expected_layers.items()}
+    env = dict(base_env)
+    with tempfile.TemporaryDirectory(prefix="podman-pull-", dir=staging) as pull_tmp:
+      blob_tmp = ensure_dir(os.path.join(pull_tmp, "tmp"))
+      env["TMPDIR"] = blob_tmp
+      if attempt_mirrors:
+        override_path = os.path.join(pull_tmp, "registries.conf")
+        with open(override_path, "w", encoding="utf-8") as handle:
+          handle.write(render_registries_override(attempt_mirrors))
+        env["CONTAINERS_REGISTRIES_CONF_OVERRIDE"] = override_path
+      elif mirrors:
+        env.pop("CONTAINERS_REGISTRIES_CONF_OVERRIDE", None)
       if rid:
-        update_installing(rid, pull_tmp="")
-  if cancel and cancel.is_set():
-    raise _Cancelled()
+        update_installing(rid, pull_tmp=os.path.basename(pull_tmp))
+      try:
+        rc, skipped_bytes, lines = _pull_image_attempt(
+          image, env, blob_tmp, layers, expected_layers, overlay_dir, existing_overlay, progress, started, cancel,
+        )
+      finally:
+        if rid:
+          update_installing(rid, pull_tmp="")
+    if cancel and cancel.is_set():
+      raise _Cancelled()
+    if rc == 0:
+      break
+    if idx + 1 < len(attempts):
+      next_src = attempts[idx + 1][0] if attempts[idx + 1] else "ghcr.io"
+      say(f"  mirror {attempt_mirrors[0]} failed, retrying via {next_src}")
   if rc != 0:
     raise LocalError(f"Can't pull {image}" + ("\n" + "\n".join(lines[-5:]) if lines else ""))
   total = sum(value[1] for value in layers.values())
@@ -2768,11 +3213,12 @@ HTTP_MAX_BYTES = 1 << 20
 
 
 def http_status(url, key=None, timeout=10):
-  headers = {"User-Agent": "omarchy-agent-local"}
+  request = urllib.request.Request(url, headers={"User-Agent": "omarchy-agent-local"})
   if key:
-    headers["Authorization"] = f"Bearer {key}"
+    # Never sent on to wherever a redirect points.
+    request.add_unredirected_header("Authorization", f"Bearer {key}")
   try:
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
       return response.status, response.read(HTTP_MAX_BYTES)
   except urllib.error.HTTPError as error:
     return error.code, b""
@@ -2906,6 +3352,40 @@ def send_warmup(rid, key, warmup, pieces):
       return
 
 
+def _amd_vram_used_bytes(gpu):
+  return int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
+
+
+def _amd_gtt_used_bytes(gpu):
+  return int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0)
+
+
+def _uma_vram_free_gib(gpu, vram_used=None):
+  """Free BIOS-carved UMA VRAM on a unified AMD APU, in GiB (0 for all other GPUs)."""
+  uma = _uma_vram_gib(gpu)
+  if not uma or not gpu.get("sysfs"):
+    return 0.0
+  total = int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_total"), "0") or 0)
+  used = _amd_vram_used_bytes(gpu) if vram_used is None else vram_used
+  return max(0.0, gib(total - used) if total > 0 else uma - gib(used))
+
+
+def _host_ram_need_gib(variant, uma_free_gib):
+  """Linux host RAM needed to start `variant`, given `uma_free_gib` of free BIOS UMA VRAM.
+  At most min(peak_gpu_gib, uma_free_gib) can land in UMA VRAM; host-only allocations plus
+  any GPU spillover into GTT must come from Linux host RAM."""
+  gpu_in_uma = min(max(0.0, variant["peak_gpu_gib"]), max(0.0, uma_free_gib))
+  return max(0.0, start_needs_gib(variant) - gpu_in_uma)
+
+
+def _has_headroom(variant, available, gpu_free, uma_free=0.0):
+  if available < start_needs_gib(variant):
+    return False
+  if uma_free > 0 and available - uma_free < _host_ram_need_gib(variant, uma_free):
+    return False
+  return variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]
+
+
 def free_memory(gpu):
   mem = meminfo()
   # Pages a GPU driver has freed wait in its pool (GPUReclaim), which MemAvailable leaves out:
@@ -2913,8 +3393,17 @@ def free_memory(gpu):
   available = gib(mem.get("MemAvailable", 0) + mem.get("GPUReclaim", 0))
   gpu_free = gpu["memory_gib"]
   if gpu.get("sysfs"):
-    used = int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0) + int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
-    gpu_free = gpu["memory_gib"] - gib(used)
+    vram_used = _amd_vram_used_bytes(gpu)
+    if gpu.get("unified"):
+      used = vram_used + _amd_gtt_used_bytes(gpu)
+      gpu_free = max(0.0, gpu["memory_gib"] - gib(used))
+      available += _uma_vram_free_gib(gpu, vram_used=vram_used)
+    else:
+      gpu_free = max(0.0, gpu["memory_gib"] - gib(vram_used))
+  elif gpu["vendor"] == "intel" and discrete_gpu(gpu):
+    vram = xe_vram(gpu["render_node"])
+    if vram:
+      gpu_free = gib(vram[0] - vram[1])
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
   elif gpu["vendor"] == "nvidia" and not gpu.get("unified"):
@@ -2993,6 +3482,8 @@ def reclaim_page_cache(need_gib):
   (GB10, N1x) CUDA doesn't count it as reclaimable at all, so a model that fits can fail to load.
   Reclaiming it first hands the model that memory whole. Where the kernel can't, the start goes
   ahead as before."""
+  if need_gib <= 0:
+    return
   mem = meminfo()
   short = need_gib + RECLAIM_MARGIN_GIB - gib(mem.get("MemFree", 0) + mem.get("GPUReclaim", 0))
   if short <= 0:
@@ -3030,12 +3521,14 @@ def make_room(variant, gpu, profile, keep):
     peer_avail = gib(pair_python(gpu["peer"], "node()", timeout=10)["ram_available"])
     peer_gap = max(0.0, variant["peak_ram_gib"] + RESERVE_GIB - peer_avail)
   available, gpu_free = free_memory(gpu)
+  uma_free = _uma_vram_free_gib(gpu)
   ram_gap = max(0.0, start_needs_gib(variant) - available)
+  if uma_free > 0:
+    ram_gap = max(ram_gap, _host_ram_need_gib(variant, uma_free) - (available - uma_free))
   gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
   if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
     return False
-  discrete_vram = gpu.get("vendor") == "nvidia" and not gpu.get("unified")
-  gpu_device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+  discrete_vram = discrete_gpu(gpu)
   has_discrete_nv = any(card.get("vendor") == "nvidia" and not card.get("unified") for card in profile.get("gpus", []))
   held = {}
   for rid in known_models():
@@ -3059,7 +3552,7 @@ def make_room(variant, gpu, profile, keep):
     else:
       r = 0.0
     if discrete_vram:
-      g = gib(held_vram_bytes(cgroup, device=gpu_device))
+      g = gib(gpu_held_vram_bytes(cgroup, gpu))
     elif (gpu.get("vendor") != "cpu"
           and model_gpu.get("vendor") == gpu.get("vendor")
           and model_gpu.get("render_node") == gpu.get("render_node")
@@ -3099,18 +3592,27 @@ def check_headroom(variant, gpu):
     peer_headroom(gpu["peer"], variant)
   for _ in range(15):
     available, gpu_free = free_memory(gpu)
-    if available >= start_needs_gib(variant) and (variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]):
-      reclaim_page_cache(start_needs_gib(variant))
+    uma_free = _uma_vram_free_gib(gpu)
+    if _has_headroom(variant, available, gpu_free, uma_free):
+      reclaim_page_cache(_host_ram_need_gib(variant, uma_free))
       return free_memory(gpu)
     time.sleep(1)
   running = [rid for rid in known_models() if unit_active(rid)]
   names = [(load_model(rid) or {}).get("recipe", {}).get("name", rid) for rid in running]
   need = start_needs_gib(variant)
-  short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
-  gpu_detail = (f" and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
-                if variant["peak_gpu_gib"] > 0 else f"; {available:.1f} GiB RAM is free.\n")
+  host_need = _host_ram_need_gib(variant, uma_free)
+  host_available = available - uma_free
+  if uma_free > 0 and available >= need and host_available < host_need:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {host_need:g} GiB host RAM)"
+    headline = (f"Not enough free host RAM right now: the model needs {host_need:g} GiB host RAM "
+                f"outside UMA VRAM; {host_available:.1f} GiB host RAM is free.\n")
+  else:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
+    gpu_detail = (f" and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
+                  if variant["peak_gpu_gib"] > 0 else f"; {available:.1f} GiB RAM is free.\n")
+    headline = f"Not enough free memory right now: the model needs {need:g} GiB RAM{gpu_detail}"
   raise LocalError(
-    f"Not enough free memory right now: the model needs {need:g} GiB RAM{gpu_detail}"
+    headline
     + (f"Local models running: {', '.join(running)} (stop one with: omarchy models stop <recipe>)\n" if running else "")
     + f"Largest memory users: {top_memory_users()}",
     short=short,
@@ -4074,6 +4576,8 @@ def repair_unit_hooks(wait=True):
         continue
       fixed = UNIT_HOOK_RE.sub(lambda match: f"{match[1]}{_quote(ENGINE)} {match[2]} ", text)
       fixed = LEGACY_SESSION_ORDER_RE.sub("", fixed)
+      if "\nPull=" not in fixed and "\nImage=" in fixed:
+        fixed = re.sub(r"(\nImage=[^\n]+\n)", r"\1Pull=never\n", fixed, count=1)
       if fixed != text:
         write_atomic(path, fixed if fixed.endswith("\n") else fixed + "\n")
         repaired.append(rid)
@@ -4209,6 +4713,11 @@ def cmd_use(argv):
       say(f"{rid} is experimental: kept for trying, and not recommended for any machine")
     elif recipe.get("retired"):
       say(f"{rid} is retired: no longer offered or recommended, and kept so a setup of it keeps working")
+  roomy = roomy_variant(catalog.recipes[rid], variant, profile, gpu, rid)
+  if roomy is not variant:
+    say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of the GPU's memory, more than what else uses the card leaves: "
+        f"setting up the one sized for {roomy['peak_gpu_gib']:g} GiB")
+    variant = roomy
   measured_load = load_measurement(catalog, catalog.recipes[rid], profile, gpu).get("load_seconds")
   # Before detaching: sudo needs this terminal.
   prepare_host(gpu)
@@ -4380,6 +4889,9 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     "measured_load_seconds": measured_load,
   }
+  if variant != compatibility(catalog, rid, profile, gpu, variant.get("ctx"))[0]:
+    # Set up for the room the card had: kept, so the larger variant isn't offered as an update.
+    manifest["variant_for_room"] = True
   if runtime.get("pair"):
     pair_setup(rid, manifest, runtime, profile["pair"])
   _, _, _, skipped = server_invocation(runtime, recipe, variant, roles, rid)
@@ -4521,7 +5033,7 @@ def start_fit(manifest, profile):
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     return False, gpu_short_error(variant, gpu).short
   available, gpu_free = free_memory(gpu)
-  if available >= start_needs_gib(variant) and (variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]):
+  if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu)):
     return True, ""
   return False, "Not enough memory"
 
@@ -4572,7 +5084,7 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     others = {other_id: held for other_id, held in holding.items() if other_id != rid}
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
-      room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+      room = min(room, profile["ram_gib"] + _uma_vram_gib(gpu) - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
     elif gpu.get("vendor") == "nvidia":
       _, gpu_free = free_memory(gpu)
       managed_used = sum(
@@ -4617,7 +5129,7 @@ def model_record(rid, manifest, profile):
     model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
   except LocalError:
     model_gpu = {}
-  memory_kind = "vram" if (model_gpu.get("vendor") == "nvidia" and not model_gpu.get("unified") and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
+  memory_kind = "vram" if (discrete_gpu(model_gpu) and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -4675,6 +5187,9 @@ def pending_update(manifest, catalog, profile):
     variant, _ = compatibility(catalog, rid, profile, gpu, manifest["variant"].get("ctx"))
     if variant is None:
       return None
+    # A variant set up for the room the card had stays while the recipe still lists it.
+    if manifest.get("variant_for_room") and manifest["variant"] in recipe.get("variant", []):
+      variant = manifest["variant"]
     change = {
       # By digest: an image that only moved to another name is the same image.
       "image": runtime["image"].rpartition("@")[2] != manifest["image"].rpartition("@")[2],
@@ -4731,7 +5246,7 @@ def registry_json(url, accept, timeout=15):
       query = urllib.parse.urlencode({key: challenge[key] for key in ("service", "scope") if key in challenge})
       token = http_json(f"{challenge['realm']}?{query}", timeout)
       headers["Authorization"] = f"Bearer {token.get('token') or token.get('access_token')}"
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
       raise LocalError(f"Can't read {url}: {error}")
   raise LocalError(f"Can't read {url}")
 
@@ -4739,18 +5254,31 @@ def registry_json(url, accept, timeout=15):
 IMAGE_MANIFESTS = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 
 
-def image_layers(image):
-  """The compressed layers of a pinned image, by digest, as its registry lists them."""
-  name, _, digest = image.rpartition("@")
-  registry, _, repo = name.partition("/")
-  manifest = registry_json(f"https://{registry}/v2/{repo}/manifests/{digest}", IMAGE_MANIFESTS)
+def _fetch_image_layers_from(host, repo, digest, image):
+  manifest = registry_json(f"https://{host}/v2/{repo}/manifests/{digest}", IMAGE_MANIFESTS)
   if "manifests" in manifest:
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
     entry = next((m for m in manifest["manifests"] if (m.get("platform") or {}).get("architecture") == arch), None)
     if entry is None:
       raise LocalError(f"{image} has no build for {arch}")
-    manifest = registry_json(f"https://{registry}/v2/{repo}/manifests/{entry['digest']}", IMAGE_MANIFESTS)
+    manifest = registry_json(f"https://{host}/v2/{repo}/manifests/{entry['digest']}", IMAGE_MANIFESTS)
   return {layer["digest"]: int(layer["size"]) for layer in manifest.get("layers", [])}
+
+
+def image_layers(image):
+  """The compressed layers of a pinned image, by digest, trying mirrors before ghcr.io."""
+  name, _, digest = image.rpartition("@")
+  registry, _, repo = name.partition("/")
+  hosts = [*image_mirrors(image), registry]
+  last_error = None
+  for host in hosts:
+    try:
+      return _fetch_image_layers_from(host, repo, digest, image)
+    except LocalError as error:
+      if "has no build for" in str(error):
+        raise
+      last_error = error
+  raise last_error
 
 
 def update_download_bytes(manifest, recipe, runtime):
@@ -4844,9 +5372,9 @@ def status_record(catalog, profile):
   vram_fields = {}
   try:
     primary_gpu = choose_gpu(profile)
-    if primary_gpu.get("vendor") == "nvidia" and not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
+    if discrete_gpu(primary_gpu) and primary_gpu.get("memory_gib", 0) > 0:
       _, vram_free = free_memory(primary_gpu)
-      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index")
+      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index") or primary_gpu.get("pdev")
       vram_fields = {
         "vram_total_gib": round(primary_gpu["memory_gib"], 1),
         "vram_free_gib": round(vram_free, 1),
@@ -4943,7 +5471,8 @@ def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
   """What the processes of one cgroup hold now that the machine can't take back: their anonymous
   memory, the GPU memory mapped from system RAM (GTT) that the driver charges to no cgroup,
   counted once per GPU client however many descriptors, or processes forked after opening the
-  GPU, share it, and any discrete NVIDIA VRAM held by those processes. The file cache they read
+  GPU, share it, and any discrete NVIDIA VRAM held by those processes (a discrete AMD card's VRAM
+  is charged as drm-memory-vram, which this leaves out like any VRAM). The file cache they read
   weights through isn't held: the kernel counts it as available, and frees it under pressure."""
   base = os.path.join(cgroup_root, cgroup.lstrip("/"))
   held = 0
@@ -4983,10 +5512,47 @@ def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
   return _nvidia_compute_vram_bytes(pids, device=device)
 
 
+# What each driver calls a client's VRAM in fdinfo: amdgpu's drm-memory-vram, xe's resident vram0.
+FDINFO_VRAM_KEYS = ("drm-memory-vram", "drm-resident-vram0")
+
+
+def drm_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+  """Discrete AMD or Intel VRAM held by the processes of one cgroup on the card at PCI address
+  `pdev`, from each GPU client's VRAM in fdinfo, counted once per client however many descriptors
+  share it."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  clients = {}
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" not in files:
+      continue
+    for pid in _read(os.path.join(folder, "cgroup.procs")).split():
+      try:
+        names = os.listdir(os.path.join(proc, pid, "fdinfo")) if pid.isdigit() else []
+      except OSError:
+        continue
+      for name in names:
+        fields = {}
+        for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
+          key, _, value = line.partition(":")
+          fields[key] = value.strip()
+        client = fields.get("drm-client-id")
+        vram = next((fields[key] for key in FDINFO_VRAM_KEYS if key in fields), "").split()
+        if client and fields.get("drm-pdev") == pdev and vram and vram[0].isdigit():
+          clients[client] = int(vram[0]) * (1024 if vram[1:] == ["KiB"] else 2**20 if vram[1:] == ["MiB"] else 1)
+  return sum(clients.values())
+
+
+def gpu_held_vram_bytes(cgroup, gpu):
+  """The VRAM one cgroup holds on a discrete GPU, from the driver of its vendor."""
+  if gpu.get("vendor") in ("amd", "intel"):
+    return drm_held_vram_bytes(cgroup, gpu.get("pdev", ""))
+  return held_vram_bytes(cgroup, device=gpu.get("nvidia_uuid") or gpu.get("nvidia_index"))
+
+
 def cmd_memory(argv):
   """What each running model holds now, in GiB, for the panel's memory bar: observed.ram_used_gib
   is what it took to load, and an idle model may since have let much of that go. On a discrete
-  NVIDIA GPU, reports VRAM held so the figure matches the card's VRAM pool."""
+  GPU, reports VRAM held so the figure matches the card's VRAM pool."""
   parser = argparse.ArgumentParser(prog="omarchy models memory")
   parser.add_argument("--json", action="store_true")
   args = parser.parse_args(argv)
@@ -5000,9 +5566,8 @@ def cmd_memory(argv):
         gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
       except LocalError:
         gpu = {}
-      if gpu.get("vendor") == "nvidia" and not gpu.get("unified"):
-        device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
-        held[rid] = round(gib(held_vram_bytes(props["ControlGroup"], device=device)), 1)
+      if discrete_gpu(gpu):
+        held[rid] = round(gib(gpu_held_vram_bytes(props["ControlGroup"], gpu)), 1)
       else:
         held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
   if args.json:
@@ -5273,6 +5838,8 @@ def _start(args, catalog, profile):
   gpu = choose_gpu(profile, manifest["gpu"])
   # Shown as loading from the click on; the memory checks below take seconds.
   clear_error(rid)
+  with contextlib.suppress(FileNotFoundError):
+    os.unlink(stop_requested_path(rid))
   started = time.time()
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
@@ -5280,15 +5847,21 @@ def _start(args, catalog, profile):
     if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, profile, keep=rid):
       write_status(catalog, profile, {rid: "activating"})
     before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
+    if manifest.get("image"):
+      ensure_image(manifest["image"])
   except LocalError as error:
     record_error(rid, error.short)
     write_status(catalog, profile)
     raise
+  if stop_requested(rid, started * 1000):
+    write_status(catalog, profile)
+    say(f"{rid} was stopped before it finished loading")
+    return 1
   before_peer = peer_free_gib(manifest)
   systemctl("reset-failed", unit_name(rid))
   result = systemctl("start", unit_name(rid))
   remember_last(manifest)
-  if result.returncode != 0 and stop_requested(rid, int(started * 1000)):
+  if result.returncode != 0 and stop_requested(rid, started * 1000):
     write_status(catalog, profile)
     say(f"{rid} was stopped before it finished loading")
     return 1
@@ -5670,9 +6243,21 @@ def cmd_validate(argv):
   errors = catalog.errors()
   if args.online and not errors:
     cache = {}
+    lock = load_weight_lock(args.catalog_dir)
     for rid, recipe in catalog.recipes.items():
       try:
-        build_artifacts(recipe, cache)
+        live_files, _ = build_artifacts(recipe, cache, lock={})
+        if lock:
+          locked_files, _ = build_artifacts(recipe, {}, lock=lock, allow_hf=False)
+          live_by_dest = {f["dest"]: f for f in live_files}
+          locked_by_dest = {f["dest"]: f for f in locked_files}
+          if set(live_by_dest) != set(locked_by_dest):
+            errors.append(f"recipes/{rid}: weights.lock.json file list differs from Hugging Face; run `omarchy-local-ai lock .`")
+          else:
+            for dest, lf in live_by_dest.items():
+              kf = locked_by_dest[dest]
+              if lf["size"] != kf["size"] or (lf.get("sha256") and lf["sha256"] != kf.get("sha256")) or (lf.get("git_oid") and lf["git_oid"] != kf.get("git_oid")) or not kf.get("sha256"):
+                errors.append(f"recipes/{rid}: weights.lock.json stale for {dest}; run `omarchy-local-ai lock .`")
       except LocalError as error:
         errors.append(f"recipes/{rid}: {error}")
       for artifact in recipe["artifacts"]:
@@ -6131,6 +6716,14 @@ LISTING_TIMEOUT = 4
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 DNS_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,252}$")
+# The key an Omarchy machine hands over by SSH, as it generates them.
+REMOTE_KEY_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+# A gateway issues its own: any bearer token (RFC 6750's b64token, so a JWT
+# too), which can't break the header it's sent in or the file it's kept in.
+GATEWAY_KEY_RE = re.compile(r"[A-Za-z0-9._~+/-]{16,4096}=*")
+# What agents are given for a gateway that needs no key: OpenAI clients
+# want one, and a server that checks none ignores it.
+KEYLESS = "none"
 REMOTE_UNITS = ("installing", "active", "activating", "inactive", "failed", "deactivating", "removing")
 OPERATOR_HINT = "Let this user change Tailscale Serve: sudo tailscale set --operator=$USER"
 
@@ -6334,6 +6927,197 @@ def publish_shares(record, catalog, profile, force=False):
       if force:
         raise
 
+
+
+def _mirror_get(url, headers=None, timeout=30, max_bytes=None):
+  req_headers = {"User-Agent": "omarchy-agent-local"}
+  if headers:
+    req_headers.update(headers)
+  try:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=req_headers), timeout=timeout) as r:
+      data = r.read(max_bytes) if max_bytes is not None else r.read()
+      return r.status, {k.lower(): v for k, v in r.headers.items()}, data
+  except urllib.error.HTTPError as e:
+    body = e.read(512)
+    hdrs = {k.lower(): v for k, v in e.headers.items()}
+    e.close()
+    return e.code, hdrs, body
+  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+    raise LocalError(f"Can't reach {url}: {e}") from None
+
+
+def cmd_lock(argv):
+  parser = argparse.ArgumentParser(prog="omarchy-local-ai lock")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory")
+  args = parser.parse_args(argv)
+  catalog = load_catalog_dir(args.directory)
+  errors = catalog.errors()
+  if errors:
+    raise LocalError("Catalog failed validation:\n  " + "\n  ".join(errors))
+  cache = {}
+  repos = {}
+  non_lfs = []
+  for recipe in catalog.recipes.values():
+    files, _ = build_artifacts(recipe, cache, lock={})
+    for rec in files:
+      rkey = f"{rec['repo']}@{rec['revision']}"
+      entry_map = repos.setdefault(rkey, {})
+      if rec["path"] in entry_map:
+        continue
+      item = {"path": rec["path"], "size": rec["size"]}
+      if rec.get("sha256"):
+        item["sha256"] = rec["sha256"]
+      else:
+        item["git_oid"] = rec["git_oid"]
+        non_lfs.append((rec, item))
+      entry_map[rec["path"]] = item
+
+  def hash_small(pair):
+    rec, item = pair
+    url = f"https://huggingface.co/{rec['repo']}/resolve/{rec['revision']}/{urllib.request.quote(rec['path'])}"
+    try:
+      with _SAFE_OPENER.open(urllib.request.Request(url, headers=_hf_headers(url)), timeout=120) as response:
+        data = response.read()
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+      raise LocalError(f"Can't fetch {url}: {error}")
+    if len(data) != rec["size"]:
+      raise LocalError(f"Size mismatch for {url}: expected {rec['size']}, got {len(data)}")
+    g = hashlib.sha1()
+    g.update(f"blob {len(data)}\0".encode())
+    g.update(data)
+    if g.hexdigest() != rec["git_oid"]:
+      raise LocalError(f"git_oid mismatch for {url}: expected {rec['git_oid']}, got {g.hexdigest()}")
+    item["sha256"] = hashlib.sha256(data).hexdigest()
+
+  if non_lfs:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(non_lfs))) as ex:
+      for fut in [ex.submit(hash_small, pair) for pair in non_lfs]:
+        fut.result()
+
+  out = {
+    "schema": WEIGHT_LOCK_SCHEMA,
+    "repos": {k: [v[p] for p in sorted(v)] for k, v in sorted(repos.items())},
+  }
+  out_path = os.path.join(args.directory, WEIGHT_LOCK_RELPATH)
+  write_atomic(out_path, json.dumps(out, indent=2, sort_keys=True) + "\n")
+  total_files = sum(len(v) for v in out["repos"].values())
+  say(f"Wrote {out_path}: {len(out['repos'])} repo revisions, {total_files} files ({len(non_lfs)} non-LFS hashed)")
+  return 0
+
+
+def cmd_mirror_check(argv):
+  parser = argparse.ArgumentParser(prog="omarchy-local-ai mirror-check")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory")
+  parser.add_argument("--host", action="append", dest="hosts", help="image mirror base URL to verify (repeatable)")
+  parser.add_argument("--weights-host", default=WEIGHT_MIRROR_CN, help="China weight mirror base URL to verify")
+  parser.add_argument("--images-only", action="store_true", help="skip weight lockfile verification")
+  parser.add_argument("--weights-only", action="store_true", help="skip container image verification")
+  args = parser.parse_args(argv)
+  hosts = args.hosts or ["https://registry.omarchy.org", WEIGHT_MIRROR_CN]
+  if not args.weights_only:
+    rt_dir = os.path.join(args.directory, "runtimes")
+    if not os.path.isdir(rt_dir):
+      raise LocalError(f"No runtimes directory at {rt_dir}")
+    refs = []
+    seen = set()
+    for fname in sorted(os.listdir(rt_dir)):
+      if not fname.endswith(".toml"):
+        continue
+      with open(os.path.join(rt_dir, fname), "rb") as handle:
+        rt = tomllib.load(handle)
+      image = rt.get("image", "")
+      if not image.startswith(IMAGE_MIRROR_PREFIX) or "@" not in image:
+        continue
+      name, _, digest = image.rpartition("@")
+      _, _, repo = name.partition("/")
+      if (repo, digest) not in seen:
+        seen.add((repo, digest))
+        refs.append((repo, digest))
+    for host in hosts:
+      base = host.rstrip("/")
+      st, _, _ = _mirror_get(f"{base}/v2/", max_bytes=2)
+      if st != 200:
+        raise LocalError(f"{base}/v2/ returned HTTP {st}")
+      checked_blobs = {}
+      for repo, digest in refs:
+        st, hdrs, raw = _mirror_get(f"{base}/v2/{repo}/manifests/{digest}", headers={"Accept": IMAGE_MANIFESTS})
+        if st != 200:
+          raise LocalError(f"{base}/v2/{repo}/manifests/{digest} returned HTTP {st}")
+        ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ct not in ALLOWED_MANIFEST_TYPES:
+          raise LocalError(f"{base} bad Content-Type {ct!r} for {repo}@{digest}")
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+          raise LocalError(f"{base} digest mismatch for {repo}@{digest}")
+        manifest = json.loads(raw)
+        sub_manifests = []
+        if "manifests" in manifest:
+          for desc in manifest["manifests"]:
+            plat = desc.get("platform") or {}
+            ann = desc.get("annotations") or {}
+            if plat.get("os") == "unknown" or ann.get("vnd.docker.reference.type") == "attestation-manifest":
+              continue
+            cd = desc["digest"]
+            cst, chdrs, craw = _mirror_get(f"{base}/v2/{repo}/manifests/{cd}", headers={"Accept": IMAGE_MANIFESTS})
+            cct = chdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+            if cst != 200 or cct not in ALLOWED_MANIFEST_TYPES or "sha256:" + hashlib.sha256(craw).hexdigest() != cd:
+              raise LocalError(f"{base} child manifest check failed for {repo}@{cd}")
+            sub_manifests.append(json.loads(craw))
+        else:
+          sub_manifests.append(manifest)
+        for sub in sub_manifests:
+          blobs = []
+          if isinstance(sub.get("config"), dict) and "digest" in sub["config"]:
+            blobs.append((sub["config"]["digest"], int(sub["config"]["size"])))
+          for layer in sub.get("layers", []):
+            blobs.append((layer["digest"], int(layer["size"])))
+          for b_digest, b_size in blobs:
+            checked_blobs.setdefault((repo, b_digest), b_size)
+
+      def check_blob(item):
+        (repo, b_digest), b_size = item
+        bst, bhdrs, bchunk = _mirror_get(f"{base}/v2/{repo}/blobs/{b_digest}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+        cr = bhdrs.get("content-range", "").strip()
+        if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{b_size}":
+          raise LocalError(f"{base} blob check failed for {repo}@{b_digest}: HTTP {bst} Content-Range={cr!r}")
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(checked_blobs)))) as ex:
+        for fut in [ex.submit(check_blob, it) for it in checked_blobs.items()]:
+          fut.result()
+      say(f"Mirror OK: {base} ({len(refs)} manifests, {len(checked_blobs)} blobs)")
+
+  if not args.images_only and (not args.hosts or args.weights_only):
+    lock = load_weight_lock(args.directory)
+    if not lock:
+      if args.weights_only:
+        raise LocalError(f"No weight lockfile at {os.path.join(args.directory, WEIGHT_LOCK_RELPATH)}")
+    else:
+      catalog = load_catalog_dir(args.directory)
+      weights = {}
+      for recipe in catalog.recipes.values():
+        files, _ = build_artifacts(recipe, {}, lock=lock, allow_hf=False)
+        for rec in files:
+          if weight_mirror_excluded(rec.get("license")) or not rec.get("sha256"):
+            continue
+          weights.setdefault(rec["sha256"], (rec["size"], f"{rec['repo']}/{rec['path']}"))
+      wbase = args.weights_host.rstrip("/")
+
+      def check_weight(item):
+        sha, (sz, label) = item
+        if sz == 0:
+          st, _, body = _mirror_get(f"{wbase}/models/sha256/{sha}", max_bytes=2)
+          if st != 200 or len(body) != 0:
+            raise LocalError(f"{wbase} empty weight check failed for {label}: HTTP {st}")
+          return
+        bst, bhdrs, bchunk = _mirror_get(f"{wbase}/models/sha256/{sha}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+        cr = bhdrs.get("content-range", "").strip()
+        if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{sz}":
+          raise LocalError(f"{wbase} weight check failed for {label} ({sha[:12]}): HTTP {bst} Content-Range={cr!r}")
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(weights)))) as ex:
+        for fut in [ex.submit(check_weight, it) for it in weights.items()]:
+          fut.result()
+      say(f"Mirror weights OK: {wbase} ({len(weights)} weights)")
+  return 0
 
 def cmd_share(argv):
   parser = argparse.ArgumentParser(prog="omarchy models share", description="Share a model with the other machines on your tailnet")
@@ -6766,22 +7550,33 @@ def clean_listing(listing, dns):
   return {"ram_total_gib": _number(listing.get("ram_total_gib")), "models": models}
 
 
-def fetch_listing(dns):
+def fetch_listing(dns, key=None, gateway=False):
   """(state, listing, error): online with its models, not_sharing, or unreachable.
   A peer's answer is untrusted: whatever it makes fetching, parsing or cleaning raise (a
   malformed response, nesting deep enough to recurse out) leaves that one peer
-  unreachable, never the whole survey."""
+  unreachable, never the whole survey. A gateway's listing is asked for with
+  its key (listing_key), if it has one: it lists what that key may use."""
   try:
-    status, body = http_status(f"https://{dns}{LISTING_ROUTE}", timeout=LISTING_TIMEOUT)
+    status, body = http_status(f"https://{dns}{LISTING_ROUTE}", key=key, timeout=LISTING_TIMEOUT)
     # Tailscale stops listening on 443 once a host's last serve route goes, so
-    # an online host refusing the connection simply shares nothing.
-    if status == 404 or (status == 0 and b"Connection refused" in body):
+    # an online host refusing the connection simply shares nothing. A gateway
+    # serves its listing on its own: refusing it is it being down, which
+    # keeps its models' lines.
+    if not gateway and (status == 404 or (status == 0 and b"Connection refused" in body)):
       return "not_sharing", None, ""
     if status != 200:
       return "unreachable", None, f"HTTP {status}" if status else body.decode(errors="replace")[:200]
     return "online", clean_listing(json.loads(body), dns), ""
   except Exception as error:
     return "unreachable", None, str(error)[:200]
+
+
+def listing_key(remote):
+  """The key a paired host's listing is asked for with: a gateway's own, and
+  none for an Omarchy machine, whose listing is the same for every peer."""
+  if not (remote or {}).get("gateway") or remote.get("keyless"):
+    return None
+  return _read(remote_key_path(remote["host"])) or None
 
 
 def remote_record(host, dns, model, paired, ram_total_gib, last_seen_ms):
@@ -6814,13 +7609,18 @@ def survey_network(previous, now=None):
     if dns and dns != me and node.get("OS") == "linux":
       peers[dns.split(".")[0]] = (dns, node.get("Online") is True)
   for host, remote in remotes.items():
-    peers.setdefault(host, (remote["dns"], False))
+    # A gateway is reached at its own address, tailnet or not: only its
+    # answer says whether it's up.
+    if remote.get("gateway"):
+      peers[host] = (remote["dns"], True)
+    else:
+      peers.setdefault(host, (remote["dns"], False))
   for host, before in (previous.get("hosts") or {}).items():
     if isinstance(before, dict) and before.get("dns"):
       peers.setdefault(host, (before["dns"], False))
   online = {host: dns for host, (dns, up) in peers.items() if up}
   with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    answers = dict(zip(online, pool.map(fetch_listing, online.values())))
+    answers = dict(zip(online, pool.map(lambda host: fetch_listing(online[host], listing_key(remotes.get(host)), gateway=bool((remotes.get(host) or {}).get("gateway"))), online)))
   for host, (dns, up) in sorted(peers.items()):
     paired = host in remotes
     before = previous.get("hosts", {}).get(host) or {}
@@ -6891,7 +7691,7 @@ def resolve_remote(mid, running_only=True):
   remote = load_remotes().get(host)
   if not connected(remote, rid):
     raise LocalError(f"{host}/{rid} isn't paired. Run: omarchy models pair {host} {rid}")
-  state, listing, error = fetch_listing(remote["dns"])
+  state, listing, error = fetch_listing(remote["dns"], listing_key(remote), gateway=bool(remote.get("gateway")))
   if state != "online":
     raise LocalError(f"{host} doesn't share models right now" if state == "not_sharing" else f"{host} isn't reachable{': ' + error if error else ''}")
   for model in listing["models"]:
@@ -6925,15 +7725,17 @@ def ssh_command(remote, *argv, interactive=False):
 
 
 def cmd_pair(argv):
-  parser = argparse.ArgumentParser(prog="omarchy models pair", description="Use the models another machine on your tailnet shares")
-  parser.add_argument("host", help="its tailnet name, or an SSH host that reaches it")
+  parser = argparse.ArgumentParser(prog="omarchy models pair", description="Use the models another machine on your tailnet shares, or a gateway serves")
+  parser.add_argument("host", help="its tailnet name, an SSH host that reaches it, or https:// and a gateway's name")
   parser.add_argument("recipe", nargs="?", help="connect just this model; without one, every model it shares")
   args = parser.parse_args(argv)
   target = args.host
-  if not SSH_TARGET_RE.match(target):
-    raise LocalError("Not a host name")
   if args.recipe is not None and not ID_RE.match(args.recipe):
     raise LocalError("Not a recipe name")
+  if target.startswith("https://"):
+    return pair_gateway(target, args.recipe)
+  if not SSH_TARGET_RE.match(target):
+    raise LocalError("Not a host name")
   # A host already paired has given its key: connecting another of its models
   # needs no SSH.
   if args.recipe:
@@ -6946,6 +7748,11 @@ def cmd_pair(argv):
       write_network()
       say(f"Paired with {remote['host']}/{args.recipe}")
       return 0
+  # A gateway paired again, by its name, is asked for its key again: there
+  # is no SSH to it.
+  gateway = next((r for r in load_remotes().values() if r.get("gateway") and target in (r["host"], r["dns"])), None)
+  if gateway:
+    return pair_gateway(f"https://{gateway['dns']}")
   say(f"Pairing with {target} over SSH")
   # ssh exits 255 both when nothing answers and when sshd turns down every key
   # offered, so its stderr tells the two apart. On a terminal a key's
@@ -6970,9 +7777,11 @@ def cmd_pair(argv):
     host, dns, key = export["host"], export["dns"], export["key"]
   except (ValueError, KeyError, IndexError, TypeError):
     raise LocalError(f"{name} didn't send its sharing details")
-  if not HOST_RE.match(str(host)) or not DNS_RE.match(str(dns)) or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+  if not HOST_RE.match(str(host)) or not DNS_RE.match(str(dns)) or not isinstance(key, str) or not REMOTE_KEY_RE.fullmatch(key):
     raise LocalError(f"{name} sent an invalid host name or key")
   with remotes_lock():
+    if (load_remotes().get(host) or {}).get("gateway"):
+      raise LocalError(f"{host} is already a gateway's name\nForget it first: omarchy models forget {host}")
     write_atomic(remote_key_path(host), key, mode=0o600)
     # The same host reached by another name keeps the models it connects.
     remote = load_remotes().get(host) or {"models": []}
@@ -6992,6 +7801,85 @@ def cmd_pair(argv):
   return 0
 
 
+def pair_gateway(url, rid=None):
+  """Pair with a gateway: a server that isn't an Omarchy machine but serves
+  the listing and an OpenAI-compatible endpoint per model at its own https
+  address, behind keys it issues or none. Its key is asked for here, never
+  taken on the command line, and checked against its listing before it's
+  stored; no key pairs a gateway that needs none."""
+  parts = urllib.parse.urlsplit(url)
+  dns = (parts.hostname or "").lower()
+  try:
+    port = parts.port
+  except ValueError:
+    port = True
+  try:
+    ipaddress.ip_address(dns)
+    literal = True
+  except ValueError:
+    literal = False
+  if not DNS_RE.match(dns) or literal or port is not None or "@" in parts.netloc or parts.path not in ("", "/") or parts.query or parts.fragment:
+    raise LocalError("A gateway is paired by its name alone, like https://models.example.com")
+  host = dns.split(".")[0]
+  if not HOST_RE.match(host):
+    raise LocalError("Not a host name")
+  status = tailscale_status() or {}
+  machines = {node_dns(node).split(".")[0] for node in [status.get("Self"), *(status.get("Peer") or {}).values()] if node_dns(node)}
+  check_gateway_name(host, dns, machines)
+  try:
+    if sys.stdin.isatty():
+      import getpass
+      key = getpass.getpass(f"Key for {dns} (Enter if it needs none): ").strip()
+    else:
+      # A script hands the key over on standard input, or an empty line.
+      key = sys.stdin.readline().strip()
+  except EOFError:
+    key = ""
+  if key and not GATEWAY_KEY_RE.fullmatch(key):
+    raise LocalError("Not a key: 16 to 4096 letters, digits or -._~+/, no spaces")
+  state, listing, error = fetch_listing(dns, key or None, gateway=True)
+  if state != "online":
+    if error in ("HTTP 401", "HTTP 403") and not key:
+      raise LocalError(f"{host} needs a key\nAsk for one from whoever runs {dns}, then: omarchy models pair https://{dns}")
+    if error in ("HTTP 401", "HTTP 403"):
+      raise LocalError(f"{host} refused the key\nAsk for another key from whoever runs {dns}")
+    raise LocalError(f"Can't reach {host}{': ' + error if error else ''}")
+  with remotes_lock():
+    # Checked again under the lock: another pairing may have taken the name.
+    check_gateway_name(host, dns, machines)
+    remote = load_remotes().get(host) or {"models": []}
+    write_atomic(remote_key_path(host), key or KEYLESS, mode=0o600)
+    remote.update(host=host, dns=dns, gateway=True, paired_ms=int(time.time() * 1000))
+    if key:
+      remote.pop("keyless", None)
+    else:
+      remote["keyless"] = True
+    if rid:
+      set_connected(remote, rid, True)
+    else:
+      remote.pop("models", None)
+      remote.pop("disconnected", None)
+    save_remote(remote)
+  network = write_network()
+  shared = [m for m in network["models"].values() if m["host"] == host and m["paired"]]
+  if shared:
+    say(f"Paired with {host}: " + ", ".join(m["recipe"] + ("" if m["offline"] else f" ({m['unit']})") for m in shared))
+  else:
+    say(f"Paired with {host}. It offers no running models to this key")
+  return 0
+
+
+def check_gateway_name(host, dns, machines):
+  """A gateway goes by its name's first label, which mustn't be a tailnet
+  machine's, an SSH pairing's or another gateway's: their models and keys
+  would be mixed up."""
+  existing = load_remotes().get(host)
+  if host in machines or (existing and not existing.get("gateway")):
+    raise LocalError(f"{host} is already a machine's name on your tailnet")
+  if existing and existing["dns"] != dns:
+    raise LocalError(f"{host} is already the name of the gateway at {existing['dns']}\nForget it first: omarchy models forget {host}")
+
+
 def cmd_forget(argv):
   parser = argparse.ArgumentParser(prog="omarchy models forget", description="Unpair a host, or disconnect one of its models with host/recipe")
   parser.add_argument("host", help="host, or host/recipe for just that model")
@@ -7004,12 +7892,16 @@ def cmd_forget(argv):
       if not connected(remote, rid):
         say(f"{host}/{rid} isn't paired")
         return 0
-      # The last model disconnected unpairs the host, dropping its key.
+      # The last model disconnected unpairs the host, dropping its key. A
+      # gateway's lines go with it: it can't be paired again over SSH, which
+      # an unpaired line would offer.
+      gone = None
       if set_connected(remote, rid, False):
         save_remote(remote)
       else:
         unpair(host)
-    write_network()
+        gone = host if remote.get("gateway") else None
+    write_network(forget=gone)
     say(f"Disconnected {host}/{rid}")
     return 0
   if not HOST_RE.match(host):
@@ -7032,7 +7924,7 @@ def cmd_network(argv):
   if args.json:
     print(json.dumps(network, indent=2))
     return 0
-  if not network["tailnet"]:
+  if not network["tailnet"] and not network["models"]:
     say("This machine isn't on a tailnet. Run: tailscale up")
     return 0
   if not network["models"]:
@@ -7145,8 +8037,10 @@ def remote_targets():
   targets = []
   for model in load_network()["models"].values():
     try:
-      # An image model is for Fantasi, not an agent.
-      if model.get("paired") and model["host"] in remotes and model.get("kind", "text") == "text":
+      # An image model is for Fantasi, not an agent. A line seen at another
+      # address than the host's pairing has now is stale: its key is for the
+      # pairing's address alone.
+      if model.get("paired") and model["host"] in remotes and model.get("dns") == remotes[model["host"]]["dns"] and model.get("kind", "text") == "text":
         targets.append(remote_target(model))
     except (KeyError, TypeError, AttributeError):
       pass
@@ -7514,6 +8408,8 @@ COMMANDS = {
   "refresh": cmd_refresh,
   "dismiss": cmd_dismiss,
   "validate": cmd_validate,
+  "lock": cmd_lock,
+  "mirror-check": cmd_mirror_check,
   "overlay": cmd_overlay,
   "link": cmd_link,
   "link-worker": cmd_link_worker,
@@ -7534,7 +8430,7 @@ SUMMARIES = {
   "remove": "Remove a model's weights, manifests and unused image",
   "share": "Share a model with the other machines on your tailnet, or stop with --off",
   "network": "List the models shared on your tailnet, including hosts that are offline",
-  "pair": "Pair with a machine over SSH to use the models it shares",
+  "pair": "Pair with a machine over SSH, or a gateway by its https name, to use the models it shares",
   "forget": "Unpair a machine and drop its models",
   "logs": "Show a model's logs, and its other half's on a paired Spark",
   "link": "Show the Spark cabled to this one; 'link setup <peer>' prepares both",
