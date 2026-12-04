@@ -2014,6 +2014,13 @@ with tempfile.TemporaryDirectory() as fake_overlay:
   check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and elapsed < 5.0 and child_terminated and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "", f"cancelled={cancelled_ok} elapsed={elapsed:.2f}s rc={spawned_procs[0].returncode if spawned_procs else None}")
   a.clear_installing("puller-cancel")
 
+# measure sets up a variant that doesn't count as fitting yet: it was not set up for the room a card had.
+a.clear_installing(rid)
+unfit = iter([(variant, "")])
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", side_effect=lambda *_: next(unfit, (None, "a draft"))), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=([], {"model": "model.gguf"})), patch.object(a, "materialize", return_value="a" * 16), patch.object(a, "ensure_image"), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "unit_active", return_value=False), patch.object(a, "check_headroom", side_effect=a.LocalError(a.NOT_ENOUGH_MEMORY)), patch.object(a, "save_model", wraps=a.save_model) as saved, patch.object(a, "write_unit_files"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"), patch.object(a, "prune_filesets"):
+  check("a variant that doesn't count as fitting is not marked as set up for the card's room", a.cmd_use([rid]) == 0 and "variant_for_room" not in saved.call_args.args[0])
+a.clear_installing(rid)
+
 # _use_setup pulls the runtime image in parallel with missing weight downloads, and cancels the sibling on failure.
 missing_file = [{"repo": "org/m", "revision": "a" * 40, "path": "model.gguf", "dest": "model.gguf", "size": 1024, "sha256": "c" * 64, "license": "mit"}]
 barrier = threading.Barrier(2, timeout=3)

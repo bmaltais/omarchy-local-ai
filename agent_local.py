@@ -4889,7 +4889,9 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     "measured_load_seconds": measured_load,
   }
-  if variant != compatibility(catalog, rid, profile, gpu, variant.get("ctx"))[0]:
+  fitting = compatibility(catalog, rid, profile, gpu, variant.get("ctx"))[0]
+  # None while measure sets up a variant that doesn't count as fitting yet: nothing was passed over.
+  if fitting is not None and variant != fitting:
     # Set up for the room the card had: kept, so the larger variant isn't offered as an update.
     manifest["variant_for_room"] = True
   if runtime.get("pair"):
