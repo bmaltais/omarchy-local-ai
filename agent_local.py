@@ -1214,6 +1214,8 @@ INPUTS = ("text", "image")
 # `drafted` variant (numbers made up or copied) never counts as fitting, and an `estimated` one
 # only after the user has confirmed it once (`recipe confirm`).
 VARIANT_SOURCES = ("measured", "estimated", "drafted")
+# OpenAI's reasoning efforts, weakest first.
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def variant_source(variant):
@@ -1371,6 +1373,12 @@ def validate_recipe(rid, recipe, runtimes, root=None, user=False):
         value = video.get(field, 24 if field == "fps" else None)
         if not isinstance(value, number) or isinstance(value, bool) or value <= 0:
           errors.append(f"{where}.video.{field}: must be a positive number")
+  # The reasoning efforts the model's chat template takes, for one that refuses the rest: an agent
+  # that sends another gets a 400, so the overlays send the nearest one it takes instead.
+  if "reasoning_efforts" in recipe:
+    efforts = recipe["reasoning_efforts"]
+    if kind != "text" or not isinstance(efforts, list) or not efforts or len(set(map(str, efforts))) != len(efforts) or any(effort not in REASONING_EFFORTS for effort in efforts):
+      errors.append(f"{where}.reasoning_efforts: must list some of {', '.join(REASONING_EFFORTS)}, for text models only")
   sampling = recipe.get("sampling", {})
   if not isinstance(sampling, dict):
     errors.append(f"{where}.sampling: must be a table")
@@ -2825,13 +2833,16 @@ def stop_unit(rid):
   ending isn't taken for a crash to restart, then the container is removed as ExecStop would, at
   once: a server mid-load doesn't heed SIGTERM, and a half-loaded model has nothing to save. The
   marker tells the stop hook and the start this was asked for, not a crash or a failed start, and
-  systemd's own failed state, from the killed server's exit, is cleared for the same reason."""
+  systemd's own failed state is cleared for the same reason: a server slower to exit than the stop
+  timeout is killed, and the unit would otherwise read as stopped unexpectedly."""
   stop_path = stop_requested_path(rid)
   write_atomic(stop_path, "")
   now = time.time()
   os.utime(stop_path, (now, now))
   if unit_props(rid, "ActiveState").get("ActiveState") != "activating":
-    return systemctl("stop", unit_name(rid))
+    result = systemctl("stop", unit_name(rid))
+    systemctl("reset-failed", unit_name(rid))
+    return result
   systemctl("stop", "--no-block", unit_name(rid))
   subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", "0", unit_base(rid)], capture_output=True)
   result = systemctl("stop", unit_name(rid))
@@ -5204,6 +5215,8 @@ def pending_update(manifest, catalog, profile):
       # A pair's workers are started from its manifest's own pair table, not the unit.
       change["settings"] = (runtime.get("pair") != manifest["runtime"].get("pair")
                             or runtime.get("warmup") != manifest["runtime"].get("warmup")
+                            # What the agent overlays are written from, beside the server's own settings.
+                            or recipe.get("reasoning_efforts") != manifest["recipe"].get("reasoning_efforts")
                             or render_container(rid, recipe, dict(runtime, image=manifest["image"]), variant, *setup)
                             != render_container(rid, manifest["recipe"], dict(manifest["runtime"], image=manifest["image"]), manifest["variant"], *setup))
   except (LocalError, KeyError, TypeError):
@@ -6866,6 +6879,9 @@ def shared_listing(record, catalog, profile, dns):
       "ctx": model["ctx"],
       "max_tokens": max_output_tokens(manifest) if manifest else DEFAULT_MAX_OUTPUT_TOKENS,
       "input": model_inputs(manifest) if manifest else ["text"],
+      # The efforts its chat template takes, as set up rather than as the catalog now says, so a
+      # paired pi never sends one the running server refuses.
+      **({"reasoning_efforts": efforts} if (efforts := (manifest.get("recipe") or recipe).get("reasoning_efforts")) else {}),
       "unit": model["unit"],
       "error": model["error"],
       "fits": model["fits"],
@@ -7527,6 +7543,7 @@ def clean_listing(listing, dns):
     inputs = [value for value in model.get("input") or ["text"] if value in INPUTS] if isinstance(model.get("input"), list) else ["text"]
     ctx = _number(model.get("ctx"))
     tokens = _number(model.get("max_tokens"))
+    efforts = list(dict.fromkeys(value for value in model.get("reasoning_efforts") if value in REASONING_EFFORTS)) if isinstance(model.get("reasoning_efforts"), list) else []
     models.append({
       "recipe": model["recipe"],
       "name": _clean(model.get("name") or model["recipe"]),
@@ -7539,6 +7556,7 @@ def clean_listing(listing, dns):
       "ctx": int(ctx) if ctx and ctx > 0 else 0,
       "max_tokens": int(min(tokens, ctx or tokens)) if tokens and tokens > 0 else DEFAULT_MAX_OUTPUT_TOKENS,
       "input": inputs or ["text"],
+      **({"reasoning_efforts": efforts} if efforts else {}),
       "unit": model.get("unit") if model.get("unit") in REMOTE_UNITS else "inactive",
       "error": _clean(model.get("error"), 300),
       "fits": model.get("fits") is not False,
@@ -7968,6 +7986,7 @@ def remote_target(model):
     # A host that doesn't publish its cap yet gets the old default.
     "max_tokens": model.get("max_tokens") or DEFAULT_MAX_OUTPUT_TOKENS,
     "input": model["input"],
+    "reasoning_efforts": model.get("reasoning_efforts"),
     "file": f"{model['host']}--{model['recipe']}",
   }
 
@@ -7986,12 +8005,27 @@ def local_target(manifest):
     "ctx": manifest["variant"]["ctx"],
     "max_tokens": max_output_tokens(manifest),
     "input": model_inputs(manifest),
+    "reasoning_efforts": manifest["recipe"].get("reasoning_efforts"),
     "file": rid,
   }
 
 
+def pi_thinking_levels(efforts):
+  """pi's thinkingLevelMap for a model whose chat template takes only `efforts`: each of pi's
+  levels sends the nearest effort the template takes, the higher of two as near, so none is
+  refused. pi offers xhigh and max only where mapped, so those are mapped only when taken."""
+  rank = {effort: index for index, effort in enumerate(REASONING_EFFORTS)}
+  taken = sorted((effort for effort in efforts if effort in rank), key=rank.get)
+  if not taken:
+    return None
+  levels = {level: min(taken, key=lambda effort: (abs(rank[effort] - rank[level]), -rank[effort]))
+            for level in ("minimal", "low", "medium", "high")}
+  levels.update({level: level for level in ("xhigh", "max") if level in taken})
+  return levels
+
+
 def pi_model(target):
-  return {
+  model = {
     "type": "chat",
     "id": target["model"],
     "name": target["name"],
@@ -8002,6 +8036,10 @@ def pi_model(target):
     "contextWindow": target["ctx"],
     "maxTokens": target["max_tokens"],
   }
+  levels = pi_thinking_levels(target.get("reasoning_efforts") or [])
+  if levels:
+    model["thinkingLevelMap"] = levels
+  return model
 
 
 def pi_provider_source(header, targets):

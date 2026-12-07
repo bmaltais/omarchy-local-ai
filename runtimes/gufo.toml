@@ -2,9 +2,9 @@
 # images/gufo: gufo-org's own runtime image, unchanged, with Caddy in front. Gufo has had no API key since 0.29, so
 # the image's Caddy answers on the model's port, refuses any request without the key in GUFO_API_KEY and streams the
 # rest to Gufo on the container's own loopback.
-image = "ghcr.io/omacom/omarchy-local-ai/gufo@sha256:c4e0bf6f9cca5efdd84b3eb3d1380ed58e0a7b60a004dc38c1e456699fb16951"
+image = "ghcr.io/omacom/omarchy-local-ai/gufo@sha256:56c59c2a7646a097f25be7cae89e8e41530e382c59b39af008588e31f15a009b"
 tier = "third-party"
-review = "reviews/gufo-c4e0bf6f9cca.toml"
+review = "reviews/gufo-56c59c2a7646.toml"
 port = 8080
 command = ["serve", "llm", "--port", "8080"]
 health = { probe = ["/bin/sh", "-c", "curl -fsS -o /dev/null -H \"Authorization: Bearer $OMARCHY_LOCAL_KEY\" http://127.0.0.1:8080/ready"] }

@@ -1672,6 +1672,20 @@ with patch.object(a, "known_models", return_value=["alpha", "beta"]), patch.obje
   check("pi's extension lists every model set up at its own port", urls == {"alpha": a.endpoint("alpha"), "beta": a.endpoint("beta")} and urls["alpha"] != urls["beta"], repr(urls))
   check("pi's extension reads the key from its file", provider["apiKey"] == "!cat -- " + shlex.quote(a.key_path()))
   check("pi's extension carries each model's context and input", [(m["contextWindow"], m["input"]) for m in provider["models"]] == [(4096, ["text", "image"]), (8192, ["text"])])
+  check("pi's overlay maps its thinking levels only for a model that lists the efforts its template takes", all("thinkingLevelMap" not in m for m in provider["models"])
+        and a.pi_model({"model": "m", "name": "M", "base_url": "u", "input": ["text"], "ctx": 1, "max_tokens": 1, "reasoning_efforts": ["low", "high", "xhigh"]})["thinkingLevelMap"]
+            == {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
+        and a.pi_thinking_levels(["medium"]) == {"minimal": "medium", "low": "medium", "medium": "medium", "high": "medium"})
+  # A paired host's model refuses the same efforts there, so its listing carries them to this pi; an
+  # unknown or repeated effort from the wire is dropped, and a listing without any leaves pi's defaults.
+  heard = a.clean_listing({"schema": a.NETWORK_SCHEMA, "models": [
+    {"recipe": "qwen", "name": "Q", "input": ["text"], "ctx": 8, "reasoning_efforts": ["low", "high", "bogus", "high", "xhigh"]},
+    {"recipe": "plain", "name": "P", "input": ["text"], "ctx": 8, "reasoning_efforts": "high"}]}, "peer.tail.ts.net")["models"]
+  over_wire = {m["recipe"]: a.remote_target(dict(m, host="peer", endpoint="https://peer/v1")) for m in heard}
+  check("a paired model's listed efforts reach pi's thinking levels, cleaned",
+        [m.get("reasoning_efforts") for m in heard] == [["low", "high", "xhigh"], None]
+        and a.pi_model(over_wire["qwen"])["thinkingLevelMap"]["medium"] == "high"
+        and "thinkingLevelMap" not in a.pi_model(over_wire["plain"]), repr(heard))
   with patch.object(a, "resolve_model", return_value=pi_set_up["beta"]):
     path, overlay_name, overlay_model = a.pi_overlay("beta")
   name, provider = pi_registered(path)
@@ -1825,8 +1839,8 @@ for state, removed in (("activating", True), ("active", False)):
        patch.object(a.subprocess, "run", side_effect=lambda argv, **_: calls.append(tuple(argv))):
     a.stop_unit("loading")
   unit, container = a.unit_name("loading"), a.unit_base("loading")
-  expected = [("stop", "--no-block", unit), ("podman", "rm", "-v", "-f", "-i", "-t", "0", container), ("stop", unit), ("reset-failed", unit)] if removed else [("stop", unit)]
-  check(f"stopping a model that is {state} {'removes its container' if removed else 'leaves it to ExecStop'}", calls == expected, repr(calls))
+  expected = [("stop", "--no-block", unit), ("podman", "rm", "-v", "-f", "-i", "-t", "0", container), ("stop", unit), ("reset-failed", unit)] if removed else [("stop", unit), ("reset-failed", unit)]
+  check(f"stopping a model that is {state} {'removes its container' if removed else 'leaves it to ExecStop'} and clears a failed state", calls == expected, repr(calls))
 a.clear_error("loading")
 with patch.dict(os.environ, {"SERVICE_RESULT": "exit-code"}), patch.object(a, "unit_props", return_value={"InactiveExitTimestamp": "@1"}), patch.object(a, "write_status") as written:
   a.cmd_status(["--write", "--stopped", "loading"])
@@ -2151,13 +2165,13 @@ with patch.object(a, "load_catalog", return_value=cat) as load, patch.object(a, 
 cat = a.load_catalog_dir(os.environ["ENGINE_ROOT"])
 here = {"platform": "x86", "ram_class": 64, "ram_gib": 62.0, "gpus": []}
 dgx = {"platform": "aarch64-gb10", "ram_class": 128, "ram_gib": 121.6, "gpus": [spark]}
-# Any recipe the GB10 runs and an x86 machine with no GPU can't (Bolt was, until it was retired).
-remote_only = "qwen3.8-27b-tensorfold"
+# Any recipe the GB10 runs and an x86 machine with no GPU can't (Bolt and Qwen3.8 27B were, until they were retired).
+remote_only = "qwen3.8-flash-next-tensorfold"
 with patch.object(a, "load_machines", return_value={"me@dgx": dgx}):
   rows = {row["id"]: row for row in a.recipe_listing(cat, here)}
   check("a recipe only the machine runs is listed as available there", rows[remote_only]["available"] and rows[remote_only]["machine"] == "me@dgx")
-  check("what the machine can't run either stays unavailable", not rows["qwen3.8-27b-gufo"]["available"] and "machine" not in rows["qwen3.8-27b-gufo"]
-      and rows["qwen3.8-27b-gufo"]["reason"].endswith("; on me@dgx: runtime gufo can't run on nvidia-gb10"))
+  check("what the machine can't run either stays unavailable", not rows["qwen3.8-flash-next-gufo"]["available"] and "machine" not in rows["qwen3.8-flash-next-gufo"]
+      and rows["qwen3.8-flash-next-gufo"]["reason"].endswith("; on me@dgx: runtime gufo can't run on nvidia-gb10"))
   check("use places a recipe this machine can't run on the machine", a.machine_placement(cat, remote_only, here) == "me@dgx" and a.machine_placement(cat, "best", here) == "me@dgx")
   check("use keeps what this machine runs here", a.machine_placement(cat, remote_only, dgx) is None)
   raises("use --on names a machine that's set up", lambda: a.machine_placement(cat, remote_only, here, on="other"), "isn't set up as a machine")
@@ -2731,7 +2745,8 @@ import contextlib
 import io
 
 curated_id = "qwen3.8-27b-gufo"
-curated_text = Path(os.environ["ENGINE_ROOT"], "recipes", curated_id + ".toml").read_text()
+# A user's copy of a curated recipe; the copy is offered even though upstream retired the original.
+curated_text = re.sub(r"(?m)^retired = true\n", "", Path(os.environ["ENGINE_ROOT"], "recipes", curated_id + ".toml").read_text())
 mine = Path(os.environ["HOME"]) / "mine"
 mine.mkdir()
 os.environ["OMARCHY_LOCAL_AI_CATALOG"] = os.environ["ENGINE_ROOT"]
@@ -2768,7 +2783,7 @@ cat = a.load_catalog()
 check("the catalog loads curated recipes, then user ones", "my-model" in cat.recipes and curated_id in cat.recipes and cat.user == {"my-model"} and cat.curated.isdisjoint(cat.user))
 code, out, _ = run(a.cmd_recipe, "list", "--json")
 with patch.object(a, "machine_profile", return_value=profile), patch.object(a, "running_models", return_value=set()), patch.object(a, "load_machines", return_value={}):
-  code, out, err = run(a.cmd_recipe, "list", "--json")
+  code, out, err = run(a.cmd_recipe, "list", "--json", "--retired")
 rows = {row["id"]: row for row in json.loads(out)}
 check("recipe list --json marks user recipes true and curated false", code == 0 and rows["my-model"]["user"] is True and rows[curated_id]["user"] is False, out + err)
 check("a user recipe survives an engine update: it is not in the engine's folder", not Path(os.environ["ENGINE_ROOT"], "recipes", "my-model.toml").exists() and a.load_catalog().user == {"my-model"})
@@ -2850,7 +2865,8 @@ big = dict(profile, ram_class=128, ram_gib=128)
 est_recipe = est_cat.recipes["est-model"]
 Path(a.confirmed_path()).write_text(json.dumps({"est-model": sorted({a.variant_key(v) for v in est_recipe["variant"]})}))
 est_gpu = a.recipe_gpu(big, est_recipe)
-check("a confirmed estimated variant fits through fits", a.fits(est_recipe["variant"][0], big, est_gpu, "est-model")[0])
+est_fit = a.fits(est_recipe["variant"][0], big, est_gpu, "est-model")
+check("a confirmed estimated variant fits through fits", est_fit[0], repr(est_fit))
 check("a confirmed estimated variant fits through pick_variant", a.pick_variant(est_recipe, big, est_gpu, None, "est-model")[0] is not None)
 check("a confirmed estimated variant fits through compatibility", a.compatibility(est_cat, "est-model", big, est_gpu)[0] is not None)
 est_cat.best = {"class": [{"gpu": est_gpu["family"], "ram_class": 128, "recipes": ["est-model"]}]}
@@ -3329,6 +3345,15 @@ os.unlink(os.path.join(a.state_dir(), "last"))
 with patch.object(a, "shared_recipes", return_value=["picture"]):
   listed = a.shared_listing({"models": {"picture": dict(picture_row, edit=True)}, "ram_total_gib": 64}, img_catalog, profile, "me.tail.ts.net")["models"]
   check("a shared image model is listed with its kind and whether it edits", [(m["recipe"], m["kind"], m["edit"]) for m in listed] == [("picture", "image", True)], repr(listed))
+  check("and lists no reasoning efforts, having none", "reasoning_efforts" not in listed[0], repr(listed))
+with patch.object(a, "shared_recipes", return_value=["thinker"]):
+  efforts_catalog = SimpleNamespace(recipes={"thinker": {"name": "T", "runtime": "none", "reasoning_efforts": ["low", "high"]}}, runtimes={})
+  thinker = a.shared_listing({"models": {"thinker": dict(picture_row, kind="text")}, "ram_total_gib": 64}, efforts_catalog, profile, "me.tail.ts.net")["models"]
+  check("a shared text model lists the efforts its recipe takes", [m.get("reasoning_efforts") for m in thinker] == [["low", "high"]], repr(thinker))
+  with patch.object(a, "load_model", return_value={"recipe": {"name": "T", "runtime": "none", "reasoning_efforts": ["high"]}, "variant": {"ctx": 8, "args": []}, "runtime": {}}):
+    thinker = a.shared_listing({"models": {"thinker": dict(picture_row, kind="text")}, "ram_total_gib": 64}, efforts_catalog, profile, "me.tail.ts.net")["models"]
+  check("and the ones it was set up with, when a newer catalog says otherwise", [m.get("reasoning_efforts") for m in thinker] == [["high"]], repr(thinker))
+with patch.object(a, "shared_recipes", return_value=["picture"]):
   handlers.clear()
   with patch.object(a, "tailscale", side_effect=fake_tailscale), patch.object(a, "tailscale_status", return_value=ts_status), patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0, stderr="")):
     a.publish_shares({"models": {"picture": picture_row}, "ram_total_gib": 64}, img_catalog, profile, force=True)
