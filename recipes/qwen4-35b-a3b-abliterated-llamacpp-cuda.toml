@@ -1,0 +1,52 @@
+name = "Qwen4 35B-A3B Abliterated"
+summary = "SC117's lower-refusal tensor-transplant of Qwen4 35B-A3B (3B active), Q4_K_XL with vision and MTP. Community research weights, not Qwen's; apply your own output moderation."
+runtime = "llamacpp-cuda"
+vendor = "qwen"
+architecture = "moe"
+input = ["text", "image"]
+reasoning_efforts = ["low", "high", "xhigh"]
+
+# Not measured itself: same architecture, Q4_K_XL tensor sizes, runtime and server settings as
+# qwen4-35b-a3b-llamacpp-cuda. Its GB10 measurement stands in; the MTP draft's acceptance may differ.
+[[hardware]]
+gpu = "nvidia-gb10"
+measured = "measurements/qwen4-35b-a3b-llamacpp-cuda-gb10.toml"
+
+# SC117's direct tensor-transplanted abliteration of Unsloth's Qwen4-35B-A3B GGUF.
+# The paired second shard contains the PLE table; the BF16 projector preserves vision.
+[[artifacts]]
+repo = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+revision = "f0341d188c5a9b7b1189705216afc071a94646c7"
+license = "apache-2.0"
+files = [
+  "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+  "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf",
+  "mmproj-BF16.gguf",
+]
+model = "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
+
+# Reuse the original Qwen4 MTP drafter; speculation is verified by the target model.
+[[artifacts]]
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+license = "apache-2.0"
+files = ["MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"]
+dest = "drafter"
+draft = "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+
+# Same 262K Q8 KV-cache variant as the original recipe.
+[[variant]]
+ctx = 262144
+peak_ram_gib = 38
+peak_gpu_gib = 36
+
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[server]
+args = ["--parallel", "1", "--ubatch-size", "1024", "--flash-attn", "on", "--jinja",
+        "--lazy-mode", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+        "--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "3",
+        "--mmproj", "/models/mmproj-BF16.gguf", "--mmproj-offload"]
