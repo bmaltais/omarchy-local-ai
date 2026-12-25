@@ -261,7 +261,8 @@ rival = dict(gpu, family="amd-other")
 tied = dict(profile, gpus=[gpu, rival])
 raises("different GPU families tied for memory require selection", lambda: a.choose_gpu(tied), "--gpu")
 check("explicit GPU resolves a memory tie", a.choose_gpu(tied, "amd-other") == rival)
-with patch.object(a, "platform_name", return_value="aarch64-n1x"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}):
+with patch.object(a, "platform_name", return_value="aarch64-n1x"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), \
+     patch.object(a, "_nvidia_smi", return_value=[]):
   n1x = a.machine_profile()
 check("an N1x laptop has a unified NVIDIA GPU of its own family", n1x["ram_class"] == 128 and [(g["vendor"], g["family"], g["memory_gib"]) for g in n1x["gpus"]] == [("nvidia", "nvidia-n1x", 120)])
 spark = dict(recipe, hardware=[{"gpu": "nvidia-gb10", "measured": "measurements/model.toml"}])
@@ -271,15 +272,15 @@ spark_48 = dict(entry, gpu="nvidia-gb10", ram_class=48, recipes=["spark"])
 check("best accepts the 48 GB RTX Spark class", not a.validate_best({"class": [spark_48]}, {"spark": spark}))
 bounded_spark_catalog = a.load_catalog()
 spark_48_picks = {
-    "recipes": "qwen4-35b-a3b-compact-llamacpp-cuda-arm64",
-    "voice_brains": "qwen4-35b-a3b-compact-llamacpp-cuda-arm64",
+    "recipes": "muse-glimmer-1.5-30b-basalt-cuda",
+    "voice_brains": "muse-glimmer-1.5-30b-basalt-cuda",
     "images": "flux2-klein-4b-sdcpp-cuda",
     "videos": "minimax-h3-sdcpp-cuda-bounded",
     "music": "ace-step-1.5-turbo-acestep-cuda",
 }
 with patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), \
      patch.object(a, "nvidia_gpus", return_value=[]), patch.object(a, "cached_pair", return_value=None), \
-     patch.object(a.platform, "machine", return_value="aarch64"), \
+     patch.object(a.platform, "machine", return_value="aarch64"), patch.object(a, "_nvidia_smi", return_value=[]), \
      patch.object(a, "meminfo", return_value={"MemTotal": 43_494_088 * 1024}):
   for spark_platform in ("aarch64-n1x", "aarch64-gb10", "x86"):
     with patch.object(a, "platform_name", return_value=spark_platform):
@@ -297,20 +298,20 @@ with patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus",
       check(f"{spark_platform} retains the GPU Danish voice at {spark_profile['ram_class']} GB",
             a.resolve_best(bounded_spark_catalog, spark_profile, field="voice", language="da")[0] == "edda-supertonic-voice-gb10")
     check(f"{spark_platform} retains the 64 GB text and video picks at 57.52 GiB visible",
-          stock_spark["ram_class"] == 64 and a.resolve_best(bounded_spark_catalog, stock_spark)[0] == "inkling-2-mini-tensorfold"
+          stock_spark["ram_class"] == 64 and a.resolve_best(bounded_spark_catalog, stock_spark)[0] == "muse-glimmer-1.5-30b-basalt-cuda"
           and a.resolve_best(bounded_spark_catalog, stock_spark, field="videos")[0] == "minimax-h3-sdcpp-cuda")
     voice_pick, voice_variant, _, _ = a.resolve_best(bounded_spark_catalog, stock_spark, field="voice_brains")
-    check(f"{spark_platform} selects the 262K 41 GiB Inkling Voice preset at 57.52 GiB visible",
-          voice_pick == "inkling-2-mini-tensorfold" and voice_variant["ctx"] == 262144
-          and voice_variant["peak_ram_gib"] == 41)
-    check(f"{spark_platform} offers Inkling then Qwen4 for Voice at 64 GB",
+    check(f"{spark_platform} selects Glimmer's 262K Voice preset at 57.52 GiB visible",
+          voice_pick == "muse-glimmer-1.5-30b-basalt-cuda" and voice_variant["ctx"] == 262144
+          and voice_variant["peak_ram_gib"] == 24)
+    check(f"{spark_platform} offers Glimmer, then Inkling and Qwen4, for Voice at 64 GB",
           a.voice_brain_recommendations(bounded_spark_catalog, stock_spark)
-          == ["inkling-2-mini-tensorfold", "qwen4-35b-a3b-llamacpp-cuda"])
+          == ["muse-glimmer-1.5-30b-basalt-cuda", "inkling-2-mini-tensorfold", "qwen4-35b-a3b-llamacpp-cuda"])
 spark_qwen = "qwen4-35b-a3b-iq3xxs-llamacpp-cuda-arm64"
 experimental_qwen = "qwen4-35b-a3b-iq3s-llamacpp-cuda-arm64"
 spark_inkling = "inkling-2-mini-iq3s-llamacpp-cuda-arm64"
 with patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), \
-     patch.object(a, "cached_pair", return_value=None), \
+     patch.object(a, "cached_pair", return_value=None), patch.object(a, "_nvidia_smi", return_value=[]), \
      patch.object(a.platform, "machine", return_value="aarch64"):
   with patch.object(a, "platform_name", return_value="aarch64-n1x"), \
        patch.object(a, "meminfo", return_value={"MemTotal": 26_661_776 * 1024}):
@@ -408,6 +409,8 @@ with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "pages-limit")):
   check("the kernel's page limit caps what an Intel GPU addresses", a.intel_gpus(64, str(drm))[0]["memory_gib"] == 32)
 with patch.object(a, "meminfo", return_value={"MemAvailable": 20 * 2**30, "GPUReclaim": 28 * 2**30, "GPUActive": 2 * 2**30}):
   check("memory a GPU driver pooled counts as free, and what it holds as used", a.free_memory(arc[0]) == (48, 46))
+with patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30, "MemAvailable": 19 * 2**30, "MemFree": 5 * 2**30, "GPUReclaim": 129 * 2**30}):
+  check("a GPU pool larger than RAM counts as no more than the RAM it could be", a.free_memory(arc[0]) == (32, 48))
 (drm / "devices" / "0000:00:02.0" / "device").write_text("0x64a0\n")
 with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "no-limit")):
   arc140v = a.intel_gpus(32, str(drm))
@@ -673,8 +676,19 @@ check("discrete NVIDIA GPUs parse name, VRAM, vram_class and unified=False",
       ], str(nv_cards))
 with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", return_value=[]), \
      patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "nvidia_gpus", side_effect=AssertionError("unified platform should not probe discrete nvidia")), \
-     patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}):
+     patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), patch.object(a, "_nvidia_smi", return_value=[]):
   check("unified NVIDIA platforms do not also probe discrete NVIDIA cards", [g["family"] for g in a.machine_profile()["gpus"]] == ["nvidia-gb10"])
+gb10_rt = {"gpus": ["nvidia-gb10"], "run": {"devices": ["cdi-nvidia"]}}
+def gb10_profile(smi):
+  with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", side_effect=lambda: []), \
+       patch.object(a, "intel_gpus", side_effect=lambda ram: []), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), \
+       patch.object(a, "_nvidia_smi", return_value=smi):
+    return a.machine_profile()["gpus"][0]
+gb10_580, gb10_unread = gb10_profile(["580.95.05"]), gb10_profile([])
+check("unified NVIDIA platforms read the driver that CUDA runtimes are gated on",
+      gb10_580["driver_version"] == "580.95.05" and not a.runtime_supports(gb10_rt, gb10_580)
+      and a.runtime_supports(gb10_rt, dict(gb10_580, driver_version="620.70.06"))
+      and gb10_unread["driver_version"] == "" and a.runtime_supports(gb10_rt, gb10_unread), str((gb10_580, gb10_unread)))
 
 igpu_big_gtt = {"vendor": "amd", "family": "amd-gfx1103", "render_node": "/dev/dri/renderD128", "unified": True, "memory_gib": 54.4}
 dgpu_card = {"vendor": "amd", "family": "amd-gfx1100", "render_node": "/dev/dri/renderD129", "unified": False, "memory_gib": 24.0}
@@ -787,6 +801,20 @@ check("compute_caps gates CUDA runtimes to the architectures their kernels suppo
       and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-a100", "unified": False, "compute_cap": "8.0"})
       and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-h100", "unified": False, "compute_cap": "9.0"})
       and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-unknown", "unified": False}))
+with patch.object(a, "_nvidia_smi", return_value=["0, NVIDIA GeForce RTX 3090, 24576, 8.6, GPU-4444, 580.196.11"]):
+  rtx3090_580 = a.nvidia_gpus()[0]
+driver_rt = cuda_caps_rt
+check("CUDA runtimes stay off drivers too old to load their kernels",
+      rtx3090_580["driver_version"] == "580.196.11"
+      and not a.runtime_supports(driver_rt, rtx3090_580)
+      and a.runtime_supports(driver_rt, dict(rtx3090_580, driver_version="615.0"))
+      and a.runtime_supports(driver_rt, dict(rtx3090_580, driver_version="620.70.06"))
+      and a.runtime_supports(driver_rt, dict(rtx3090_580, driver_version=""))
+      and a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), rtx3090_580), str(rtx3090_580))
+driver_reason = a.compatibility(SimpleNamespace(recipes={"model": dict(recipe, runtime="cuda-x86")}, runtimes={"cuda-x86": driver_rt}),
+                                "model", profile, rtx3090_580)
+check("a recipe whose runtime needs a newer driver says so",
+      driver_reason[0] is None and "needs NVIDIA driver 615 or newer, this machine has 580.196.11" in driver_reason[1], str(driver_reason))
 check("validate_runtime checks compute_caps format and requires cdi-nvidia",
       not a.validate_runtime("cuda-x86", cuda_caps_rt)
       and any("compute_caps" in e for e in a.validate_runtime("cuda-x86", dict(cuda_caps_rt, compute_caps=[])))
@@ -1539,7 +1567,8 @@ for name in ("c" * 16, "c" * 16 + ".rank0", "d" * 16, "d" * 16 + ".rank0"):
   (base / name).mkdir(parents=True)
 a.prune_filesets("keep", "c" * 16)
 check("pruning keeps a file set's rank inputs and drops the others'", sorted(p.name for p in base.iterdir()) == ["c" * 16, "c" * 16 + ".rank0"])
-with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", side_effect=lambda: []), patch.object(a, "intel_gpus", return_value=[]):
+with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", side_effect=lambda: []), patch.object(a, "intel_gpus", return_value=[]), \
+     patch.object(a, "_nvidia_smi", return_value=[]):
   check("no pair without a record of one", "pair" not in a.machine_profile())
   Path(a.pair_path()).parent.mkdir(parents=True, exist_ok=True)
   Path(a.pair_path()).write_text(json.dumps({"peer": "10.99.0.2", "host": "spark2", "home": "/home/u", "ram_gib": 121.9}))
@@ -2229,6 +2258,62 @@ with patch.object(a.time, "sleep"), patch.object(a, "hf_token", return_value="")
     resumed_set = a.materialize("resume", [cut_record], {})
 check("a download resumes from the origin when a mirror ignores the Range header",
       asked == [f"bytes={5 * step}-", f"bytes={7 * step}-"] and Path(a.fileset_dir("resume", resumed_set), "m.gguf").read_bytes() == whole, repr(asked))
+
+# Destinations sharing a digest use one download and one staging file.
+shared_bytes = b"shared-staging-fixture-" * 1024
+shared_sha = hashlib.sha256(shared_bytes).hexdigest()
+dup_a = {"repo": "o/a", "revision": "1" * 40, "path": "a.bin", "dest": "a/shared.bin", "size": len(shared_bytes), "sha256": shared_sha, "license": "apache-2.0"}
+dup_b = {"repo": "o/b", "revision": "2" * 40, "path": "b.bin", "dest": "b/shared.bin", "size": len(shared_bytes), "sha256": shared_sha, "license": "apache-2.0"}
+shared_hits = []
+def serve_shared(request, timeout=None):
+  shared_hits.append((request.full_url, request.get_header("Range")))
+  return Body(shared_bytes)
+a.begin_installing("shared-single", {"name": "Shared Single"})
+single_prog = a.Progress(rid="shared-single")
+shared_runtime = {"image": "ghcr.io/example/img"}
+shared_manifest = {"image": shared_runtime["image"], "recipe": {}}
+shared_recipe = {"artifacts": [{"repo": dup_a["repo"]}, {"repo": dup_b["repo"]}]}
+with patch.object(a.time, "sleep"), patch.object(a, "hf_token", return_value=""), \
+     patch.object(a, "build_artifacts", return_value=([dup_a, dup_b], {})), \
+     patch.object(a._SAFE_OPENER, "open", side_effect=serve_shared), \
+     patch.object(a.shutil, "disk_usage", return_value=SimpleNamespace(free=2 * 2**30 + len(shared_bytes))):
+  check("update estimate counts a missing shared blob once",
+        a.update_download_bytes(shared_manifest, shared_recipe, shared_runtime) == len(shared_bytes))
+  single_fs = a.materialize("shared-single", [dup_a, dup_b], {}, progress=single_prog)
+  check("update estimate omits a shared blob already in the store",
+        a.update_download_bytes(shared_manifest, shared_recipe, shared_runtime) == 0)
+single_inst = a.load_installing("shared-single")
+a.clear_installing("shared-single")
+out_a = Path(a.fileset_dir("shared-single", single_fs), "a/shared.bin")
+out_b = Path(a.fileset_dir("shared-single", single_fs), "b/shared.bin")
+check("materialize deduplicates destinations sharing a digest into one download and one space/progress share",
+      len(shared_hits) == 1
+      and single_prog.total == len(shared_bytes)
+      and single_prog.done == len(shared_bytes)
+      and single_inst["partials"] == [shared_sha + ".part"]
+      and out_a.read_bytes() == shared_bytes and out_b.read_bytes() == shared_bytes
+      and out_a.stat().st_ino == out_b.stat().st_ino
+      and not Path(a.partial_path(dup_a)).exists(),
+      f"hits={len(shared_hits)} total={single_prog.total} done={single_prog.done} partials={single_inst.get('partials')}")
+
+# A seed may contain either destination, or both as hardlinks from an earlier fileset.
+for both in (False, True):
+  os.unlink(a.blob_path(dup_a))
+  with tempfile.TemporaryDirectory() as seed_dir:
+    seed_b = Path(seed_dir, dup_b["dest"])
+    seed_b.parent.mkdir(parents=True)
+    seed_b.write_bytes(shared_bytes)
+    if both:
+      seed_a = Path(seed_dir, dup_a["dest"])
+      seed_a.parent.mkdir(parents=True)
+      os.link(seed_b, seed_a)
+    seed_rid = "shared-seed-both" if both else "shared-seed-second"
+    with patch.object(a._SAFE_OPENER, "open", side_effect=AssertionError("seed should prevent network fetch")):
+      seeded_fs = a.materialize(seed_rid, [dup_a, dup_b], {}, seed_dir=seed_dir)
+    seed_output = Path(a.fileset_dir(seed_rid, seeded_fs))
+    check(f"materialize adopts a shared seed with {'both destinations' if both else 'only the second destination'}",
+          (seed_output / dup_a["dest"]).read_bytes() == shared_bytes
+          and (seed_output / dup_a["dest"]).stat().st_ino == (seed_output / dup_b["dest"]).stat().st_ino)
 
 # Pre-sizing the runtime image reserves its download and unpack share upfront, skipped
 # layers don't spike download speed, and unpacking advances the bar without faking speed.
@@ -3540,8 +3625,8 @@ for machine, host in (("x86_64", "x86"), ("aarch64", "aarch64")):
                if row["available"] and row["id"] in offload_ids}
     if machine == "x86_64":
       text_pick, text_variant, _, _ = a.resolve_best(offload_catalog, offload_profile)
-      check("the RTX 4090 selects the 128K Inkling offload text preset",
-            text_pick == "inkling-2-mini-llamacpp-cuda-offload" and text_variant["ctx"] == 131072)
+      check("the RTX 4090 selects Muse Glimmer 1.5 with its full window for text",
+            text_pick == "muse-glimmer-1.5-30b-llamacpp-cuda-x86" and text_variant["ctx"] == 262144, repr((text_pick, text_variant)))
       voice_pick, voice_variant, _, _ = a.resolve_best(offload_catalog, offload_profile, field="voice_brains")
       check("the RTX 4090 selects the 128K Inkling offload Voice preset",
             voice_pick == "inkling-2-mini-llamacpp-cuda-offload" and voice_variant["ctx"] == 131072
@@ -3563,8 +3648,13 @@ with patch.object(a.platform, "machine", return_value="x86_64"):
         "inkling-2-mini-llamacpp" in arc_picker and arc_voice_ids[1] not in arc_picker)
   larger_arc_gpu = dict(arc_voice_gpu, memory_gib=96, max_memory_gib=96)
   larger_arc_profile = dict(arc_voice_profile, ram_gib=128, ram_class=128, gpus=[larger_arc_gpu])
-  check("128 GB Arc B390 keeps the existing Inkling text recommendation",
-        a.match_class(offload_catalog.best, larger_arc_profile, larger_arc_gpu)["recipes"] == ["inkling-2-mini-llamacpp"]
+  arc_text_pick, arc_text_variant, _, _ = a.resolve_best(offload_catalog, arc_voice_profile)
+  check("32 GB Arc B390 leads text with Glimmer at 64K",
+        arc_text_pick == "muse-glimmer-1.5-30b-64k-llamacpp-arc" and arc_text_variant["ctx"] == 65536,
+        repr((arc_text_pick, arc_text_variant)))
+  check("128 GB Arc B390 leads text with Glimmer, then Inkling",
+        a.match_class(offload_catalog.best, larger_arc_profile, larger_arc_gpu)["recipes"]
+        == ["muse-glimmer-1.5-30b-64k-llamacpp-arc", "inkling-2-mini-llamacpp"]
         and a.voice_brain_recommendations(offload_catalog, larger_arc_profile) == [])
   arc_listing = {row["id"]: row for row in a.recipe_listing(offload_catalog, larger_arc_profile) if row["available"]}
   long_arc_qwen = "qwen4-35b-a3b-llamacpp"
@@ -3885,6 +3975,62 @@ for name, answers, message in (("that answers without the key", [(200, found)], 
                                ("that lists no models", [(401, b""), (200, b"not json")], "found no lm, embedding, dit, vae model")):
   with patch.object(a, "http_status", side_effect=answers):
     raises(f"an ace-server {name} is refused", lambda: a.post_start_checks("song", "test-key", ace_rt), message)
+
+# The catalog's ACE-Step Vulkan recipe uses 256-frame VAE tiles on unified GPUs (to stay within
+# amdgpu's compute ring timeout on APUs like Radeon 780M / 860M) while discrete cards take the
+# discrete variant without --vae-chunk.
+ace_cat = a.load_catalog_dir(os.environ["ENGINE_ROOT"])
+ace_errors = ace_cat.errors()
+check("catalog validates with ACE-Step unified VAE chunk override", not ace_errors, "\n".join(ace_errors))
+ace_rid = "ace-step-1.5-turbo-acestep"
+ace_recipe = ace_cat.recipes[ace_rid]
+ace_runtime = ace_cat.runtimes[ace_recipe["runtime"]]
+ace_roles = {"model": "acestep"}
+for unified_name, unified_gpu in (
+  ("Radeon 780M (amd-gfx1103)",
+   {"vendor": "amd", "family": "amd-gfx1103", "render_node": "/dev/dri/renderD128",
+    "vram_gib": 0.5, "gtt_gib": 22.63, "unified": True, "memory_gib": 23.13, "max_memory_gib": 24.5, "sysfs": ""}),
+  ("Strix Point (amd-strix-point)",
+   {"vendor": "amd", "family": "amd-strix-point", "render_node": "/dev/dri/renderD128",
+    "vram_gib": 0.5, "gtt_gib": 22.63, "unified": True, "memory_gib": 23.13, "max_memory_gib": 24.5, "sysfs": ""}),
+):
+  unified_profile = {"platform": "x86", "ram_class": 32, "ram_gib": 31.5, "gpus": [unified_gpu]}
+  ace_uv, ace_ureason = a.compatibility(ace_cat, ace_rid, unified_profile, unified_gpu)
+  check(f"{unified_name} picks the unified ACE-Step variant with --vae-chunk 256",
+        ace_uv is not None and not ace_ureason and not a.discrete_variant(ace_uv)
+        and ace_uv.get("args") == ["--vae-chunk", "256"],
+        repr((ace_uv, ace_ureason)))
+  _, ace_uargv, _, _ = a.server_invocation(ace_runtime, ace_recipe, ace_uv, ace_roles, ace_rid)
+  check(f"{unified_name} passes --vae-chunk 256 to ace-server",
+        ace_uargv == ["ace-server", "--host", "0.0.0.0", "--port", "8085", "--models", "/models/acestep", "--vae-chunk", "256"],
+        repr(ace_uargv))
+  ace_uunit = a.render_container(ace_rid, ace_recipe, ace_runtime, ace_uv, ace_roles, unified_gpu, "a" * 16)
+  ace_uexec = next((line for line in ace_uunit.splitlines() if line.startswith("Exec=")), "")
+  check(f"{unified_name} Quadlet Exec line includes --vae-chunk 256",
+        '"--vae-chunk" "256"' in ace_uexec, repr(ace_uexec))
+rx_gpu = {"vendor": "amd", "family": "amd-gfx1200", "render_node": "/dev/dri/renderD128",
+          "vram_gib": 15.92, "gtt_gib": 0, "unified": False, "memory_gib": 15.92,
+          "max_memory_gib": 15.92, "vram_class": 16, "sysfs": ""}
+rx_profile = {"platform": "x86", "ram_class": 32, "ram_gib": 32.0, "gpus": [rx_gpu]}
+ace_dv, ace_dreason = a.compatibility(ace_cat, ace_rid, rx_profile, rx_gpu)
+check("RX 9060 XT (amd-gfx1200) picks the discrete ACE-Step variant without --vae-chunk",
+      ace_dv is not None and not ace_dreason and a.discrete_variant(ace_dv) and "args" not in ace_dv,
+      repr((ace_dv, ace_dreason)))
+_, ace_dargv, _, _ = a.server_invocation(ace_runtime, ace_recipe, ace_dv, ace_roles, ace_rid)
+check("RX 9060 XT runs ace-server without --vae-chunk 256",
+      ace_dargv == ["ace-server", "--host", "0.0.0.0", "--port", "8085", "--models", "/models/acestep"]
+      and "--vae-chunk" not in ace_dargv,
+      repr(ace_dargv))
+ace_dunit = a.render_container(ace_rid, ace_recipe, ace_runtime, ace_dv, ace_roles, rx_gpu, "a" * 16)
+ace_dexec = next((line for line in ace_dunit.splitlines() if line.startswith("Exec=")), "")
+check("RX 9060 XT Quadlet Exec line omits --vae-chunk",
+      ace_dexec.startswith('Exec="ace-server"') and "--vae-chunk" not in ace_dexec,
+      repr(ace_dexec))
+small_vram_gpu = dict(rx_gpu, vram_gib=6.0, memory_gib=6.0, max_memory_gib=6.0, vram_class=8)
+check("ACE-Step variants do not cross over between discrete and unified GPUs when memory falls short",
+      a.pick_variant(ace_recipe, dict(rx_profile, ram_gib=10.0), rx_gpu)[0] is None
+      and a.pick_variant(ace_recipe, dict(rx_profile, gpus=[small_vram_gpu]), small_vram_gpu)[0] is None
+      and a.pick_variant(ace_recipe, dict(unified_profile, ram_gib=14.0), unified_gpu)[0] is None)
 
 # Stable Audio 3 music runtime: api = "sa3" checks /props for dit, decoder, text_encoder, tokenizer,
 # and vocals = false marks an instrumental-only music recipe.

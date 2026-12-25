@@ -595,11 +595,12 @@ def _nvidia_smi(query, device=None):
 
 def nvidia_gpus():
   gpus = []
-  for line in _nvidia_smi("index,name,memory.total,compute_cap,uuid"):
+  for line in _nvidia_smi("index,name,memory.total,compute_cap,uuid,driver_version"):
     parts = [part.strip() for part in line.split(",")]
     if len(parts) < 5:
       continue
     index, name, total_mib, compute_cap, uuid = parts[:5]
+    driver = parts[5] if len(parts) > 5 else ""
     try:
       vram_gib = round(float(total_mib) / 1024, 2)
     except ValueError:
@@ -617,6 +618,7 @@ def nvidia_gpus():
       "max_memory_gib": vram_gib,
       "vram_class": vram_class(vram_gib),
       "compute_cap": compute_cap,
+      "driver_version": driver,
       "nvidia_index": index,
       "nvidia_uuid": uuid,
       "sysfs": "",
@@ -761,7 +763,9 @@ def machine_profile():
     gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram)
     gpus.append(gpu)
   if platform in NVIDIA_UNIFIED_FAMILIES:
-    gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": ""})
+    # CUDA runtimes need NVIDIA_DRIVER_FLOOR; a driver that can't be read is left empty and allowed.
+    driver = next(iter(_nvidia_smi("driver_version")), "")
+    gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": "", "driver_version": driver})
   else:
     gpus.extend(nvidia_gpus())
   uma_vram = sum(_uma_vram_gib(gpu) for gpu in gpus)
@@ -932,7 +936,7 @@ def node():
   name = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
   mem = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo") if line.split()[1:2]}
   return {"gpu": name, "ram_total": mem.get("MemTotal", 0), "ram_available": mem.get("MemAvailable", 0),
-          "ram_free": mem.get("MemFree", 0) + mem.get("GPUReclaim", 0), "home": os.path.expanduser("~"), "host": os.uname().nodename}
+          "ram_free": mem.get("MemFree", 0) + gpu_reclaim(mem, mem.get("MemFree", 0)), "home": os.path.expanduser("~"), "host": os.uname().nodename}
 def data_dir():
   home = os.path.expanduser("~")
   share = os.path.join(home, ".local", "share", "omarchy")
@@ -1803,11 +1807,25 @@ def compute_cap_supported(runtime, gpu):
   return False
 
 
+# Every CUDA image is built with CUDA 13.4, whose compressed fatbins an older driver can't read: on the 580
+# driver (CUDA 13.0) they fail to load with "no kernel image is available for execution on the device".
+NVIDIA_DRIVER_FLOOR = 615
+
+
+def driver_supported(runtime, gpu):
+  """Whether `gpu`'s NVIDIA driver can load a CUDA runtime's kernels. A driver that wasn't read gets the benefit
+  of the doubt."""
+  if "cdi-nvidia" not in (runtime.get("run") or {}).get("devices", []):
+    return True
+  major = str(gpu.get("driver_version") or "").split(".")[0]
+  return not major.isdigit() or int(major) >= NVIDIA_DRIVER_FLOOR
+
+
 def runtime_supports(runtime, gpu):
   """Whether the runtime's image works on this GPU: its vendor, its class, or
-  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`, and its compute capability
-  matches `compute_caps` when the runtime restricts CUDA targets. An architecture-specific
-  image also has to match the host."""
+  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`, its compute capability
+  matches `compute_caps` when the runtime restricts CUDA targets, and a CUDA runtime's
+  driver is new enough. An architecture-specific image also has to match the host."""
   if "arch" in runtime and runtime["arch"] != platform.machine():
     return False
   if bool(runtime.get("pair")) != (gpu.get("nodes", 1) == 2):
@@ -1822,7 +1840,7 @@ def runtime_supports(runtime, gpu):
     or gpu["vendor"] in gpus
     or gpu_class(gpu["family"]) in gpus
   )
-  return matched and compute_cap_supported(runtime, gpu)
+  return matched and compute_cap_supported(runtime, gpu) and driver_supported(runtime, gpu)
 
 
 def variant_key(variant):
@@ -1907,6 +1925,9 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
   runtime = catalog.runtimes.get(recipe.get("runtime"), {})
   # Whether it works here and whether it fits: measurements decide only what best.toml recommends.
   if not runtime_supports(runtime, gpu):
+    if not driver_supported(runtime, gpu):
+      return None, (f"runtime {recipe.get('runtime')} needs NVIDIA driver {NVIDIA_DRIVER_FLOOR} or newer, "
+                    f"this machine has {gpu['driver_version']}")
     return None, f"runtime {recipe.get('runtime')} can't run on {gpu['family']}"
   return pick_variant(recipe, profile, gpu, ctx, rid)
 
@@ -2776,8 +2797,15 @@ def materialize(rid, files, roles, seed_dir=None, progress=None, cancel=None):
   # to a copy on another disk (startdgx's model store) whose blobs are gone: nothing to fetch either way.
   if os.path.isdir(target):
     return fileset
-  missing = [record for record in files if not os.path.isfile(blob_path(record))]
-  missing = [record for record in missing if not adopt_seed(record, seed_dir)]
+  # Destinations sharing a digest use the same blob and staging file.
+  missing_by_blob = {}
+  for record in files:
+    blob = blob_path(record)
+    if os.path.isfile(blob) or adopt_seed(record, seed_dir):
+      missing_by_blob.pop(blob, None)
+    else:
+      missing_by_blob.setdefault(blob, record)
+  missing = list(missing_by_blob.values())
   if missing and load_installing(rid) is not None:
     update_installing(rid, partials=[os.path.basename(partial_path(record)) for record in missing])
   need = sum(record["size"] for record in missing)
@@ -3728,11 +3756,20 @@ def _has_headroom(variant, available, gpu_free, uma_free=0.0):
   return variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]
 
 
+def gpu_reclaim(mem, counted):
+  """GPUReclaim, up to the RAM that `counted` (MemAvailable or MemFree) leaves out. It can read
+  far above MemTotal, as about 129 GiB on a 32 GiB machine with two amdgpu cards."""
+  pooled = mem.get("GPUReclaim", 0)
+  if "MemTotal" not in mem:
+    return pooled
+  return max(0, min(pooled, mem["MemTotal"] - counted))
+
+
 def free_memory(gpu):
   mem = meminfo()
   # Pages a GPU driver has freed wait in its pool (GPUReclaim), which MemAvailable leaves out:
   # the kernel gives them back under pressure, and the next model loads into them.
-  available = gib(mem.get("MemAvailable", 0) + mem.get("GPUReclaim", 0))
+  available = gib(mem.get("MemAvailable", 0) + gpu_reclaim(mem, mem.get("MemAvailable", 0)))
   gpu_free = gpu["memory_gib"]
   if gpu.get("sysfs"):
     vram_used = _amd_vram_used_bytes(gpu)
@@ -3827,7 +3864,7 @@ def reclaim_page_cache(need_gib):
   if need_gib <= 0:
     return
   mem = meminfo()
-  short = need_gib + RECLAIM_MARGIN_GIB - gib(mem.get("MemFree", 0) + mem.get("GPUReclaim", 0))
+  short = need_gib + RECLAIM_MARGIN_GIB - gib(mem.get("MemFree", 0) + gpu_reclaim(mem, mem.get("MemFree", 0)))
   if short <= 0:
     return
   scope = {}
@@ -5710,7 +5747,8 @@ def update_download_bytes(manifest, recipe, runtime):
     need += sum(size for digest, size in layers.items() if digest not in have)
   if recipe.get("artifacts") != manifest["recipe"].get("artifacts"):
     files, _ = build_artifacts(recipe)
-    need += sum(record["size"] for record in files if not os.path.isfile(blob_path(record)))
+    # Destinations sharing a digest share one blob.
+    need += sum({blob_path(r): r["size"] for r in files if not os.path.isfile(blob_path(r))}.values())
   return need
 
 
